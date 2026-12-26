@@ -1,0 +1,115 @@
+"""Unit tests for Nifty 50 / Next 50 TRI and NSE Fixed-Income index fetcher (Task 6)."""
+
+from __future__ import annotations
+
+import json
+from datetime import date
+from pathlib import Path
+
+import httpx
+import pytest
+
+from prism_v2.market_data.contracts import HistoricalFetchError, HistoryOrigin
+from prism_v2.market_data.tri_history import (
+    NIFTY_INDICES_TRI_URL,
+    fetch_nifty_index_series,
+    import_index_csv,
+)
+
+
+def test_fetch_nifty_tri_chunks_multi_year_range_and_normalizes_dates() -> None:
+    seen_payloads: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == NIFTY_INDICES_TRI_URL
+        body = json.loads(request.content.decode("utf-8"))
+        cinfo = body["cinfo"]
+        seen_payloads.append(cinfo)
+
+        if "2024" in cinfo and "2025" not in cinfo:
+            rows = [
+                {"HistoricalDate": "02-Jan-2024", "TotalReturnsIndex": "28000.50"},
+                {"HistoricalDate": "01-Jan-2024", "TotalReturnsIndex": "27950.00"},
+            ]
+        else:
+            rows = [
+                {"HistoricalDate": "01-Jan-2025", "TotalReturnsIndex": "31000.00"},
+                {"HistoricalDate": "02-Jan-2025", "TotalReturnsIndex": "31125.25"},
+            ]
+        return httpx.Response(200, json={"d": json.dumps(rows)})
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(transport=transport) as client:
+        series = fetch_nifty_index_series(
+            "NIFTY 50",
+            start_date=date(2024, 1, 1),
+            end_date=date(2025, 1, 15),
+            chunk_days=365,
+            http_client=client,
+        )
+
+    assert len(seen_payloads) == 2
+    assert series.symbol == "NIFTY50_TRI"
+    assert series.origin == HistoryOrigin.EXCHANGE_OFFICIAL_TRI
+    assert series.bars.index.tz is None
+    assert series.bars.index.is_monotonic_increasing
+    assert len(series.bars) == 4
+    assert float(series.bars["Close"].iloc[0]) == pytest.approx(27950.00)
+    assert float(series.bars["Close"].iloc[-1]) == pytest.approx(31125.25)
+
+
+def test_fetch_nifty_index_supports_fixed_income_indices_and_rejects_empty() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if "Nifty 1D Rate Index" in body["cinfo"]:
+            return httpx.Response(
+                200,
+                json={
+                    "d": json.dumps(
+                        [
+                            {"HistoricalDate": "01-Jan-2024", "CLOSE": "2200.10"},
+                            {"HistoricalDate": "02-Jan-2024", "CLOSE": "2200.50"},
+                        ]
+                    )
+                },
+            )
+        return httpx.Response(200, json={"d": "[]"})
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(transport=transport) as client:
+        rate_series = fetch_nifty_index_series(
+            "Nifty 1D Rate Index",
+            start_date=date(2024, 1, 1),
+            end_date=date(2024, 1, 5),
+            http_client=client,
+        )
+        assert float(rate_series.bars["Close"].iloc[-1]) == pytest.approx(2200.50)
+
+        with pytest.raises(HistoricalFetchError):
+            fetch_nifty_index_series(
+                "Nifty 5 yr Benchmark G-Sec",
+                start_date=date(2024, 1, 1),
+                end_date=date(2024, 1, 5),
+                http_client=client,
+            )
+
+
+def test_import_index_csv_handles_2col_and_rejects_invalid_prices(tmp_path: Path) -> None:
+    good_csv = tmp_path / "nifty_next50_tri.csv"
+    good_csv.write_text(
+        "Date,TotalReturnsIndex\n"
+        "2024-01-02,65000.0\n"
+        "2024-01-01,64800.0\n"
+        "2024-01-02,65010.0\n",
+        encoding="utf-8",
+    )
+    series = import_index_csv(good_csv, "NIFTYNEXT50_TRI")
+    assert series.symbol == "NIFTYNEXT50_TRI"
+    assert series.origin == HistoryOrigin.EXCHANGE_OFFICIAL_TRI
+    assert len(series.bars) == 2
+    assert float(series.bars["Close"].iloc[-1]) == pytest.approx(65010.0)
+
+    bad_csv = tmp_path / "bad_tri.csv"
+    bad_csv.write_text("Date,Close\n2024-01-01,-10.0\n", encoding="utf-8")
+    with pytest.raises(HistoricalFetchError):
+        import_index_csv(bad_csv, "NIFTY50_TRI")

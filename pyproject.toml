@@ -1,0 +1,70 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "prism-v2"
+version = "0.1.0"
+description = "Prism-V2 passive multi-asset portfolio engine, FIFO tax-lot ledger, and manual CNC execution handoff"
+readme = "GEMINI.md"
+requires-python = ">=3.13"
+dependencies = [
+    "httpx>=0.28.1",
+    "logzero>=1.7.0",
+    "numpy>=2.2.6",
+    "pandas>=2.3.2",
+    "pyotp>=2.10.0",
+    "python-dateutil>=2.9.0",
+    "requests>=2.31.0",
+    "smartapi-python>=1.5.5",
+    "yfinance>=1.7.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "mypy>=1.15.0",
+    "pandas-stubs>=2.2.0",
+    "pytest>=9.2.0",
+    "pytest-cov>=6.0.0",
+    "ruff>=0.11.0",
+    "types-python-dateutil>=2.9.0",
+    "types-requests>=2.32.0",
+]
+
+[project.scripts]
+prism = "prism_v2.handoff_cli.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"
+
+[tool.coverage.run]
+branch = true
+source = ["src/prism_v2"]
+
+[tool.coverage.report]
+fail_under = 80
+show_missing = true
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "RUF"]
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+mypy_path = "src"
+warn_unreachable = true
+warn_unused_configs = true
+
+[[tool.mypy.overrides]]
+module = ["SmartApi", "logzero", "yfinance"]
+ignore_missing_imports = true

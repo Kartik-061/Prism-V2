@@ -1,0 +1,49 @@
+# Environment & Secrets
+.env
+*.env
+.env.*
+*broker*.json
+*credentials*
+*secret*
+*token*.txt
+config/broker_*.json
+config/*angel*.json
+config/*fyers*.json
+*angel*.json
+*fyers*.json
+*.pem
+*.key
+*.p12
+
+# Local Databases & Runtime State
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+data/live/
+data/cache/
+logs/
+*.log
+
+# Python & Tooling
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+lcov.info
+dist/
+build/
+*.egg-info/
+
+# OS & Editor
+.DS_Store
+Thumbs.db

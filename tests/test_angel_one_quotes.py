@@ -1,0 +1,339 @@
+"""Tests for Angel One FULL depth quotes, partial fallbacks, candles, and ScripMaster (Task 4)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pyotp
+import pytest
+
+from prism_v2.market_data.angel_one import (
+    AngelOneQuoteClient,
+    parse_nse_eq_scrip_master,
+)
+from prism_v2.market_data.contracts import QuoteSource
+
+
+def _write_creds(root: Path) -> None:
+    cfg = root / "config" / "broker_angel_one.json"
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(
+        json.dumps(
+            {
+                "API_KEY": "DUMMY_KEY",
+                "CLIENT_CODE": "C1001",
+                "PIN": "1234",
+                "TOTP_KEY": pyotp.random_base32(),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_batched_full_depth_and_partial_alt_token_plus_stale_fallback(tmp_path: Path) -> None:
+    _write_creds(tmp_path)
+
+    cache_dir = tmp_path / "data" / "cache"
+    cache_dir.mkdir(parents=True)
+    (cache_dir / "latest_closes.csv").write_text(
+        "Date,NIFTYBEES.NS,JUNIORBEES.NS,MON100.NS,GOLDBEES.NS,SILVERBEES.NS,LIQUIDCASE.NS\n"
+        "2026-12-24,270.0,700.0,180.0,62.0,90.0,108.5\n",
+        encoding="utf-8",
+    )
+    (cache_dir / "scrip_master_nse.json").write_text(
+        json.dumps(
+            [
+                {"exch_seg": "NSE", "symbol": "LIQUIDCASE-EQ", "token": "21750"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    ltp_calls: list[tuple[str, str, str]] = []
+    full_calls: list[list[str]] = []
+
+    class FakeSession:
+        def __init__(self, api_key: str) -> None:
+            self.api_key = api_key
+
+        def generateSession(self, clientCode: str, password: str, totp: str) -> dict[str, Any]:
+            return {"status": True, "data": {"jwtToken": "Bearer JWT_OK"}}
+
+        def getfeedToken(self) -> str:
+            return "FEED_OK"
+
+        def getMarketData(
+            self, mode: str, exchangeTokens: dict[str, list[str]]
+        ) -> dict[str, Any]:
+            assert mode == "FULL"
+            tokens = exchangeTokens["NSE"]
+            full_calls.append(list(tokens))
+            return {
+                "status": True,
+                "data": {
+                    "fetched": [
+                        {
+                            "tradingSymbol": "NIFTYBEES-EQ",
+                            "symbolToken": "10576",
+                            "ltp": 275.25,
+                            "depth": {
+                                "buy": [{"price": 275.10, "quantity": 100, "orders": 2}],
+                                "sell": [{"price": 275.40, "quantity": 150, "orders": 3}],
+                            },
+                        },
+                        {
+                            "tradingSymbol": "LIQUIDCASE-EQ",
+                            "symbolToken": "21750",
+                            "ltp": 109.12,
+                            "depth": {
+                                "buy": [{"price": 109.11, "quantity": 5000, "orders": 4}],
+                                "sell": [{"price": 109.13, "quantity": 6000, "orders": 5}],
+                            },
+                        },
+                    ],
+                    "unfetched": [{"symbolToken": "22739"}],
+                },
+            }
+
+        def ltpData(self, exchange: str, tradingsymbol: str, symboltoken: str) -> dict[str, Any]:
+            ltp_calls.append((exchange, tradingsymbol, symboltoken))
+            if tradingsymbol == "MON100-EQ" and symboltoken == "14925":
+                return {"status": True, "data": {"ltp": 182.75}}
+            return {"status": False, "message": "Token unavailable"}
+
+        def getCandleData(self, historicDataParams: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "status": True,
+                "data": [
+                    ["2026-12-23T00:00:00+05:30", 274.0, 276.0, 273.5, 275.0, 12000],
+                    ["2026-12-24T00:00:00+05:30", 275.0, 276.5, 274.5, 275.25, 14000],
+                ],
+            }
+
+        def searchScrip(self, exchange: str, searchscrip: str) -> dict[str, Any]:
+            return {"status": True, "data": []}
+
+    client = AngelOneQuoteClient(
+        project_root=tmp_path,
+        allow_sibling_config=False,
+        smart_connect_factory=FakeSession,
+        rate_limit_sleep=0.0,
+    )
+    quotes = client.get_all_quotes()
+    assert "21750" in full_calls[0]
+
+    assert quotes["NIFTYBEES.NS"].source == QuoteSource.ANGEL_ONE_LIVE
+    assert quotes["NIFTYBEES.NS"].ltp == pytest.approx(275.25)
+    assert quotes["NIFTYBEES.NS"].depth is not None
+    assert quotes["NIFTYBEES.NS"].depth.spread_pct == pytest.approx(0.30 / 275.25)
+
+    assert quotes["LIQUIDCASE.NS"].source == QuoteSource.ANGEL_ONE_LIVE
+    assert quotes["LIQUIDCASE.NS"].token == "21750"
+
+    # MON100 fell back from primary 22739 -> alt_token 14925 and stayed ANGEL_ONE_LIVE
+    assert quotes["MON100.NS"].source == QuoteSource.ANGEL_ONE_LIVE
+    assert quotes["MON100.NS"].token == "14925"
+    assert quotes["MON100.NS"].ltp == pytest.approx(182.75)
+    assert ("NSE", "MON100-EQ", "22739") in ltp_calls
+    assert ("NSE", "MON100-EQ", "14925") in ltp_calls
+
+    # GOLDBEES had neither FULL nor ltpData -> degraded strictly per-symbol to LOCAL_FALLBACK_STALE
+    assert quotes["GOLDBEES.NS"].source == QuoteSource.LOCAL_FALLBACK_STALE
+    assert quotes["GOLDBEES.NS"].ltp == pytest.approx(62.0)
+
+    candles = client.get_historical_candles("NIFTYBEES", days=5)
+    assert list(candles.columns) == ["Open", "High", "Low", "Close", "Volume"]
+    assert candles.index.tz is None
+    assert float(candles["Close"].iloc[-1]) == pytest.approx(275.25)
+
+    single = client.get_quote("NIFTYBEES")
+    assert single.source == QuoteSource.ANGEL_ONE_LIVE
+
+
+def test_sibling_config_discovery_and_candle_error_when_offline(tmp_path: Path) -> None:
+    codex_root = tmp_path / "CODEX"
+    project_root = codex_root / "Prism-V2"
+    sibling_cfg = codex_root / "Prism-Terminal" / "config" / "broker_angel_one.json"
+    project_root.mkdir(parents=True)
+    sibling_cfg.parent.mkdir(parents=True)
+    sibling_cfg.write_text(
+        json.dumps(
+            {
+                "API_KEY": "SIBLING_KEY",
+                "CLIENT_CODE": "SIB1",
+                "PIN": "2468",
+                "TOTP_KEY": pyotp.random_base32(),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    client = AngelOneQuoteClient(
+        project_root=project_root,
+        allow_sibling_config=True,
+        auto_connect=False,
+    )
+    assert client.credentials is not None
+    assert client.credentials.client_code == "SIB1"
+
+    from prism_v2.market_data.contracts import HistoricalFetchError
+
+    with pytest.raises(HistoricalFetchError):
+        client.get_historical_candles("NIFTYBEES", days=5)
+
+
+def test_cached_scrip_master_overrides_static_token_and_filters_zero_qty_depth(
+    tmp_path: Path,
+) -> None:
+    _write_creds(tmp_path)
+    cache_dir = tmp_path / "data" / "cache"
+    cache_dir.mkdir(parents=True)
+    # Override NIFTYBEES-EQ token from static 10576 -> 99111 via scrip_master_nse.json
+    (cache_dir / "scrip_master_nse.json").write_text(
+        json.dumps([{"exch_seg": "NSE", "symbol": "NIFTYBEES-EQ", "token": "99111"}]),
+        encoding="utf-8",
+    )
+
+    seen_tokens: list[list[str]] = []
+
+    class DepthFilterSession:
+        def __init__(self, api_key: str) -> None:
+            self.api_key = api_key
+
+        def generateSession(self, clientCode: str, password: str, totp: str) -> dict[str, Any]:
+            return {"status": True, "data": {"jwtToken": "Bearer OK"}}
+
+        def getfeedToken(self) -> str:
+            return "FEED"
+
+        def getMarketData(self, mode: str, exchangeTokens: dict[str, list[str]]) -> dict[str, Any]:
+            seen_tokens.append(list(exchangeTokens["NSE"]))
+            return {
+                "status": True,
+                "data": {
+                    "fetched": [
+                        {
+                            "tradingSymbol": "NIFTYBEES-EQ",
+                            "symbolToken": "99111",
+                            "ltp": 280.0,
+                            "depth": {
+                                "buy": [
+                                    {"price": 279.0, "quantity": 0, "orders": 0},
+                                    {"price": 279.5, "quantity": 100, "orders": 2},
+                                ],
+                                "sell": [
+                                    {"price": 280.5, "quantity": 0, "orders": 0},
+                                    {"price": 280.2, "quantity": 200, "orders": 1},
+                                ],
+                            },
+                        }
+                    ]
+                },
+            }
+
+        def ltpData(self, exchange: str, tradingsymbol: str, symboltoken: str) -> dict[str, Any]:
+            if tradingsymbol == "GOLDBEES-EQ":
+                return {"status": True, "data": {"ltp": 65.0}}
+            return {"status": False}
+
+        def getCandleData(self, historicDataParams: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "status": True,
+                "data": [
+                    ["2026-12-24T09:15:00+05:30", 279.0, 280.0, 278.5, 279.5, 1000],
+                    ["2026-12-24T09:30:00+05:30", 279.5, 281.0, 279.0, 280.5, 1500],
+                ],
+            }
+
+        def searchScrip(self, exchange: str, searchscrip: str) -> dict[str, Any]:
+            return {"status": True, "data": []}
+
+    client = AngelOneQuoteClient(
+        project_root=tmp_path,
+        allow_sibling_config=False,
+        smart_connect_factory=DepthFilterSession,
+        rate_limit_sleep=0.0,
+    )
+    quotes = client.get_all_quotes(["NIFTYBEES", "GOLDBEES"])
+    assert "99111" in seen_tokens[0]
+    assert quotes["NIFTYBEES.NS"].token == "99111"
+    assert quotes["NIFTYBEES.NS"].depth is not None
+    # Zero-qty level 0 filtered out -> real best bid/ask are 279.5 / 280.2
+    assert quotes["NIFTYBEES.NS"].depth.best_bid == pytest.approx(279.5)
+    assert quotes["NIFTYBEES.NS"].depth.best_ask == pytest.approx(280.2)
+    # Primary-token ltpData fallback carries explicit depth=None warning
+    assert quotes["GOLDBEES.NS"].warning is not None
+    assert "depth=None" in quotes["GOLDBEES.NS"].warning
+
+    intraday = client.get_historical_candles("NIFTYBEES", days=1, interval="FIFTEEN_MINUTE")
+    assert len(intraday) == 2
+
+
+def test_unsorted_and_malformed_fallback_csv_degrades_safely(tmp_path: Path) -> None:
+    cache_dir = tmp_path / "data" / "cache"
+    cache_dir.mkdir(parents=True)
+    # Unsorted descending dates -> should sort ascending and return 2026-12-24 (275.0), not 200.0
+    (cache_dir / "latest_closes.csv").write_text(
+        "Date,NIFTYBEES.NS\n2026-12-24,275.0\n2026-01-01,200.0\n",
+        encoding="utf-8",
+    )
+    client = AngelOneQuoteClient(
+        project_root=tmp_path,
+        allow_sibling_config=False,
+        auto_connect=False,
+    )
+    snap = client.get_quote("NIFTYBEES")
+    assert snap.source == QuoteSource.LOCAL_FALLBACK_STALE
+    assert snap.ltp == pytest.approx(275.0)
+
+    # Integer-indexed CSV must not fabricate 1970-01-01
+    (cache_dir / "latest_closes.csv").write_text("idx,NIFTYBEES.NS\n0,275.0\n1,280.0\n")
+    snap_bad = client.get_quote("NIFTYBEES")
+    assert snap_bad.source == QuoteSource.UNAVAILABLE
+
+
+def test_day1_empty_cache_returns_unavailable_without_filenotfounderror(tmp_path: Path) -> None:
+    client = AngelOneQuoteClient(
+        project_root=tmp_path,
+        allow_sibling_config=False,
+        auto_connect=False,
+    )
+    quotes = client.get_all_quotes()
+    assert len(quotes) == 6
+    for snap in quotes.values():
+        assert snap.source == QuoteSource.UNAVAILABLE
+        assert snap.ltp is None
+
+
+def test_scrip_master_filters_strictly_nse_and_exact_eq_symbols(tmp_path: Path) -> None:
+    raw_master = [
+        {"exch_seg": "BSE", "symbol": "LIQUIDCASE-EQ", "token": "999999"},
+        {"exch_seg": "NSE", "symbol": "LIQUIDCASE-BL", "token": "888888"},
+        {"exch_seg": "NSE", "symbol": "LIQUIDCASE-EQ", "token": "22473"},
+        {"exch_seg": "NSE", "symbol": "GILT5YBEES-EQ", "token": "2937"},
+        {"exch_seg": "NSE", "symbol": "MON100-EQ", "token": "14925"},
+        {"exch_seg": "NSE", "symbol": "SILVERBEES-EQ", "token": "11736"},
+        {"exch_seg": "NSE", "symbol": "RELIANCE-EQ", "token": "2885"},
+    ]
+    parsed = parse_nse_eq_scrip_master(
+        raw_master,
+        target_trading_symbols=("LIQUIDCASE-EQ", "GILT5YBEES-EQ", "MON100-EQ", "SILVERBEES-EQ"),
+    )
+    assert parsed == {
+        "LIQUIDCASE-EQ": "22473",
+        "GILT5YBEES-EQ": "2937",
+        "MON100-EQ": "14925",
+        "SILVERBEES-EQ": "11736",
+    }
+
+    client = AngelOneQuoteClient(
+        project_root=tmp_path,
+        allow_sibling_config=False,
+        auto_connect=False,
+    )
+    resolved = client.refresh_scrip_master(fetcher=lambda _url: raw_master)
+    assert resolved["LIQUIDCASE-EQ"] == "22473"
+    assert resolved["GILT5YBEES-EQ"] == "2937"
+    assert (tmp_path / "data" / "cache" / "scrip_master_nse.json").exists()

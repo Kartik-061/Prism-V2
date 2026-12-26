@@ -1,0 +1,322 @@
+"""Unit tests for split-adjusted ETF history and backward-chained proxies (Task 7)."""
+
+from __future__ import annotations
+
+from datetime import date
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from prism_v2.market_data.contracts import HistoricalFetchError, HistoryOrigin
+from prism_v2.market_data.tri_history import (
+    HistoricalDataStore,
+    build_backward_chained_proxy,
+    compute_inr_silver_proxy,
+    import_rbi_rate_csv,
+    validate_split_continuity,
+)
+
+
+def _make_ohlcv(dates: list[str], closes: list[float]) -> pd.DataFrame:
+    idx = pd.to_datetime(dates)
+    return pd.DataFrame(
+        {
+            "Open": closes,
+            "High": [c * 1.01 for c in closes],
+            "Low": [c * 0.99 for c in closes],
+            "Close": closes,
+            "Volume": [10000.0] * len(closes),
+        },
+        index=idx,
+    )
+
+
+def test_split_continuity_guard_catches_symmetric_split_jumps() -> None:
+    ok = _make_ohlcv(["2024-01-01", "2024-01-02", "2024-01-03"], [100.0, 102.0, 98.0])
+    validate_split_continuity(ok, "NIFTYBEES.NS")
+
+    # 2:1 unadjusted split drop (-50%) -> caught by ret <= -0.45
+    split_2_for_1 = _make_ohlcv(["2024-01-01", "2024-01-02"], [200.0, 100.0])
+    with pytest.raises(HistoricalFetchError, match="split"):
+        validate_split_continuity(split_2_for_1, "NIFTYBEES.NS")
+
+    # Reverse split / 2x unadjusted jump (+100%) -> caught by ret >= 0.80
+    reverse_split = _make_ohlcv(["2024-01-01", "2024-01-02"], [100.0, 185.0])
+    with pytest.raises(HistoricalFetchError, match="split"):
+        validate_split_continuity(reverse_split, "GOLDBEES.NS")
+
+
+def test_backward_chained_proxy_eliminates_seam_jump_and_applies_ter() -> None:
+    # Live SILVERBEES starts on 2022-02-24 at ₹62.50/unit
+    live_bars = _make_ohlcv(["2022-02-24", "2022-02-25"], [62.50, 63.10])
+
+    # Proxy raw in COMEX USD/oz * USD/INR (~1900 INR/oz, completely different unit scale!)
+    silver_usd = _make_ohlcv(
+        ["2022-02-22", "2022-02-23", "2022-02-24"],
+        [24.00, 24.48, 24.9696],  # +2.0% each day
+    )
+    usdinr = _make_ohlcv(
+        ["2022-02-22", "2022-02-23", "2022-02-24"],
+        [75.0, 75.0, 75.0],
+    )
+    inr_silver_proxy = compute_inr_silver_proxy(silver_usd, usdinr)
+
+    stitched = build_backward_chained_proxy(
+        symbol="SILVERBEES.NS",
+        live_bars=live_bars,
+        proxy_bars=inr_silver_proxy,
+        annual_ter=0.0,
+        methodology="COMEX SI=F * USD/INR backward return-chained from SILVERBEES launch",
+    )
+
+    assert stitched.origin == HistoryOrigin.PROXY_HISTORY
+    assert stitched.proxy_start == date(2022, 2, 22)
+    assert stitched.proxy_end == date(2022, 2, 23)
+    assert stitched.bars.index.tz is None
+    assert len(stitched.bars) == 4
+    # Seam return from 2022-02-23 -> 2022-02-24 matches +2.0% exactly (no scaling jump!)
+    seam_ret = (
+        float(stitched.bars.loc[pd.Timestamp("2022-02-24"), "Close"])
+        / float(stitched.bars.loc[pd.Timestamp("2022-02-23"), "Close"])
+        - 1.0
+    )
+    assert seam_ret == pytest.approx(0.02, rel=1e-6)
+    assert float(stitched.bars.loc[pd.Timestamp("2022-02-24"), "Close"]) == pytest.approx(62.50)
+
+
+def test_fixed_income_proxy_deducts_ter_and_store_distinguishes_live_vs_proxy(
+    tmp_path: Path,
+) -> None:
+    # Live LIQUIDCASE starts 2024-02-01 at ₹100.00
+    def fake_yf(symbol: str, start: date, end: date) -> pd.DataFrame:
+        if symbol == "LIQUIDCASE.NS":
+            return _make_ohlcv(["2024-02-01", "2024-02-02"], [100.00, 100.02])
+        if symbol == "NIFTYBEES.NS":
+            return _make_ohlcv(["2024-01-01", "2024-02-02"], [240.00, 245.00])
+        raise AssertionError(f"Unexpected yf symbol {symbol}")
+
+    # Cache Nifty 1D Rate Index CSV (rising 10% over 365.25 days or exact 1-day test)
+    rate_csv = tmp_path / "nifty_1d_rate.csv"
+    rate_csv.write_text(
+        "Date,Close\n2023-02-01,2000.0\n2024-02-01,2140.0\n",
+        encoding="utf-8",
+    )
+
+    store = HistoricalDataStore(
+        cache_dir=tmp_path / "cache",
+        yf_fetcher=fake_yf,
+        index_csv_overrides={"Nifty 1D Rate Index": rate_csv},
+    )
+
+    live_only = store.get_series(
+        "LIQUIDCASE",
+        mode="live_only",
+        start_date=date(2023, 1, 1),
+        end_date=date(2024, 2, 2),
+    )
+    assert live_only.origin == HistoryOrigin.EXCHANGE_LIVE_ETF
+    assert live_only.proxy_start is None
+    assert live_only.proxy_end is None
+    assert len(live_only.bars) == 2
+
+    proxied = store.get_series(
+        "LIQUIDCASE",
+        mode="proxy_extended_2011",
+        start_date=date(2023, 1, 1),
+        end_date=date(2024, 2, 2),
+    )
+    assert proxied.origin == HistoryOrigin.PROXY_HISTORY
+    assert proxied.proxy_start == date(2023, 2, 1)
+    assert proxied.proxy_end == date(2023, 2, 1)
+    assert proxied.proxy_methodology is not None
+    assert "Nifty 1D Rate Index" in proxied.proxy_methodology
+    assert "0.25%" in proxied.proxy_methodology
+
+    # Gross 1-year return = +7.00%, minus 0.25% TER = +6.75% net -> 100 / 1.0675
+    prev_close = float(proxied.bars.loc[pd.Timestamp("2023-02-01"), "Close"])
+    expected_net = 100.00 / (1.0 + (0.07 - 0.0025))
+    assert prev_close == pytest.approx(expected_net, rel=1e-4)
+
+    # Non-proxied NIFTYBEES stays EXCHANGE_LIVE_ETF even under proxy_extended_2011
+    nb = store.get_series(
+        "NIFTYBEES",
+        mode="proxy_extended_2011",
+        start_date=date(2024, 1, 1),
+        end_date=date(2024, 2, 2),
+    )
+    assert nb.origin == HistoryOrigin.EXCHANGE_LIVE_ETF
+
+
+def test_rbi_rate_csv_secondary_fallback_parser(tmp_path: Path) -> None:
+    rbi_csv = tmp_path / "rbi_rates.csv"
+    rbi_csv.write_text(
+        "Date,RatePct\n2023-01-01,6.00\n2023-07-02,6.50\n2024-01-01,6.50\n",
+        encoding="utf-8",
+    )
+    df = import_rbi_rate_csv(rbi_csv)
+    assert df.index.tz is None
+    assert float(df["Close"].iloc[0]) == pytest.approx(100.0)
+    assert float(df["Close"].iloc[-1]) > 106.0
+
+
+def test_store_gilt_silver_rbi_fallback_and_universe_history(tmp_path: Path) -> None:
+    rbi_csv = tmp_path / "rbi.csv"
+    rbi_csv.write_text(
+        "Date,RatePct\n2023-01-01,6.25\n2024-01-01,6.50\n2024-02-01,6.50\n",
+        encoding="utf-8",
+    )
+    gilt_csv = tmp_path / "gilt5y.csv"
+    gilt_csv.write_text(
+        "Date,Close\n2020-07-01,4000.0\n2021-07-01,4200.0\n",
+        encoding="utf-8",
+    )
+    n50_csv = tmp_path / "n50_tri.csv"
+    n50_csv.write_text("Date,TotalReturnsIndex\n2024-01-01,28000.0\n2024-02-02,28500.0\n")
+    nn50_csv = tmp_path / "nn50_tri.csv"
+    nn50_csv.write_text("Date,TotalReturnsIndex\n2024-01-01,64000.0\n2024-02-02,65000.0\n")
+
+    def fake_yf(symbol: str, start: date, end: date) -> pd.DataFrame:
+        mapping = {
+            "NIFTYBEES.NS": _make_ohlcv(
+                ["2011-01-01", "2016-01-01", "2020-01-01", "2024-02-02"],
+                [50.0, 82.0, 140.0, 245.0],
+            ),
+            "JUNIORBEES.NS": _make_ohlcv(
+                ["2011-01-01", "2016-01-01", "2020-01-01", "2024-02-02"],
+                [100.0, 175.0, 310.0, 520.0],
+            ),
+            "MON100.NS": _make_ohlcv(
+                ["2011-01-01", "2016-01-01", "2020-01-01", "2024-02-02"],
+                [20.0, 35.0, 62.0, 108.0],
+            ),
+            "GOLDBEES.NS": _make_ohlcv(
+                ["2011-01-01", "2016-01-01", "2020-01-01", "2024-02-02"],
+                [25.0, 32.0, 42.0, 55.0],
+            ),
+            "SILVERBEES.NS": _make_ohlcv(["2022-02-24", "2024-02-02"], [62.5, 74.0]),
+            "LIQUIDCASE.NS": _make_ohlcv(["2024-02-01", "2024-02-02"], [100.0, 100.02]),
+            "GILT5YBEES.NS": _make_ohlcv(["2021-07-01", "2024-02-02"], [50.0, 56.0]),
+            "SI=F": _make_ohlcv(["2021-02-24", "2022-02-24"], [26.0, 24.5]),
+            "INR=X": _make_ohlcv(["2021-02-24", "2022-02-24"], [73.0, 75.0]),
+        }
+        return mapping[symbol]
+
+    store = HistoricalDataStore(
+        cache_dir=tmp_path / "cache",
+        yf_fetcher=fake_yf,
+        index_csv_overrides={
+            "Nifty 5 yr Benchmark G-Sec": gilt_csv,
+            "NIFTY 50": n50_csv,
+            "NIFTY NEXT 50": nn50_csv,
+        },
+        rbi_rate_csv=rbi_csv,
+    )
+
+    gilt_series = store.get_series(
+        "GILT5YBEES",
+        mode="proxy_extended_2011",
+        start_date=date(2020, 1, 1),
+        end_date=date(2024, 2, 2),
+    )
+    assert gilt_series.origin == HistoryOrigin.PROXY_HISTORY
+    assert "0.10%" in (gilt_series.proxy_methodology or "")
+    expected_gilt_prev = 50.0 / (1.0 + (0.05 - 0.0010))
+    assert float(gilt_series.bars.loc[pd.Timestamp("2020-07-01"), "Close"]) == pytest.approx(
+        expected_gilt_prev, rel=1e-4
+    )
+
+    # LIQUIDCASE uses secondary RBI rate CSV when offline httpx fails on Nifty 1D Rate Index
+    liq_series = store.get_series(
+        "LIQUIDCASE",
+        mode="proxy_extended_2011",
+        start_date=date(2022, 1, 1),
+        end_date=date(2024, 2, 2),
+    )
+    assert liq_series.origin == HistoryOrigin.PROXY_HISTORY
+    assert "RBI rate CSV" in (liq_series.proxy_methodology or "")
+
+    # Full universe fetch returns 6 active sleeves + 2 TRI benchmarks
+    bundle = store.get_universe_history(
+        mode="proxy_extended_2011",
+        start_date=date(2020, 1, 1),
+        end_date=date(2024, 2, 2),
+    )
+    assert set(bundle) == {
+        "NIFTYBEES.NS",
+        "JUNIORBEES.NS",
+        "MON100.NS",
+        "GOLDBEES.NS",
+        "SILVERBEES.NS",
+        "LIQUIDCASE.NS",
+        "NIFTY50_TRI",
+        "NIFTYNEXT50_TRI",
+    }
+    assert bundle["SILVERBEES.NS"].origin == HistoryOrigin.PROXY_HISTORY
+    assert bundle["NIFTY50_TRI"].origin == HistoryOrigin.EXCHANGE_OFFICIAL_TRI
+
+
+def test_comma_csv_values_pre_listing_window_and_rbi_business_day_expansion(
+    tmp_path: Path,
+) -> None:
+    from prism_v2.market_data.tri_history import import_index_csv
+
+    comma_csv = tmp_path / "comma_tri.csv"
+    comma_csv.write_text(
+        'Date,TotalReturnsIndex\n2023-12-29,"998.50"\n2024-01-01,"1,002.50"\n',
+        encoding="utf-8",
+    )
+    imported = import_index_csv(comma_csv, "NIFTY50_TRI")
+    assert len(imported.bars) == 2
+    assert float(imported.bars["Close"].iloc[-1]) == pytest.approx(1002.50)
+
+    # Sparse RBI policy dates expand onto business days
+    rbi_csv = tmp_path / "rbi_sparse.csv"
+    rbi_csv.write_text("Date,RatePct\n2023-01-02,6.00\n2023-01-06,6.50\n", encoding="utf-8")
+    rbi_df = import_rbi_rate_csv(rbi_csv)
+    assert len(rbi_df) == 5  # Mon Jan 2 .. Fri Jan 6
+
+    # Proxy-extended window ending BEFORE ETF launch (e.g. 2015..2023 for 2024 LIQUIDCASE)
+    def fake_yf(symbol: str, start: date, end: date) -> pd.DataFrame:
+        if symbol == "LIQUIDCASE.NS" and end >= date(2024, 2, 1):
+            return _make_ohlcv(["2024-02-01", "2024-02-02"], [100.0, 100.02])
+        raise HistoricalFetchError("No data before listing")
+
+    rate_csv = tmp_path / "nifty_1d_pre.csv"
+    rate_csv.write_text(
+        "Date,Close\n2022-01-03,1900.0\n2023-12-29,2100.0\n2024-02-01,2115.0\n",
+        encoding="utf-8",
+    )
+    cache_dir = tmp_path / "cache"
+    store = HistoricalDataStore(
+        cache_dir=cache_dir,
+        yf_fetcher=fake_yf,
+        index_csv_overrides={"Nifty 1D Rate Index": rate_csv},
+    )
+    pre_only = store.get_series(
+        "LIQUIDCASE",
+        mode="proxy_extended_2011",
+        start_date=date(2022, 1, 3),
+        end_date=date(2023, 12, 29),
+    )
+    assert pre_only.origin == HistoryOrigin.PROXY_HISTORY
+    assert pre_only.bars.index[-1] <= pd.Timestamp("2023-12-29")
+    assert any(cache_dir.glob("*.csv"))
+
+
+def test_missing_live_start_bridges_return_without_zero_flattening() -> None:
+    live_bars = _make_ohlcv(["2022-02-24", "2022-02-25"], [62.50, 63.00])
+    # Proxy missing 2022-02-24 (e.g., holiday), has 2022-02-22 -> 2022-02-26 (+4% over 4 days)
+    proxy_bars = _make_ohlcv(["2022-02-22", "2022-02-26"], [100.0, 104.0])
+    stitched = build_backward_chained_proxy(
+        symbol="SILVERBEES.NS",
+        live_bars=live_bars,
+        proxy_bars=proxy_bars,
+        annual_ter=0.0,
+        methodology="Interpolated bridge test",
+    )
+    # 2022-02-22 -> 2022-02-24 is 2/4 of 4-day +4% move -> sqrt(1.04) - 1, not 0%
+    p_22 = float(stitched.bars.loc[pd.Timestamp("2022-02-22"), "Close"])
+    expected_p_22 = 62.50 / (104.0 / 100.0) ** 0.5
+    assert p_22 == pytest.approx(expected_p_22, rel=1e-4)
+
