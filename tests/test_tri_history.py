@@ -11,6 +11,7 @@ import pytest
 
 from prism_v2.market_data.contracts import HistoricalFetchError, HistoryOrigin
 from prism_v2.market_data.tri_history import (
+    NIFTY_INDICES_HIST_URL,
     NIFTY_INDICES_TRI_URL,
     fetch_nifty_index_series,
     import_index_csv,
@@ -113,3 +114,46 @@ def test_import_index_csv_handles_2col_and_rejects_invalid_prices(tmp_path: Path
     bad_csv.write_text("Date,Close\n2024-01-01,-10.0\n", encoding="utf-8")
     with pytest.raises(HistoricalFetchError):
         import_index_csv(bad_csv, "NIFTY50_TRI")
+
+
+def test_fetch_nifty_direct_list_payload_and_debt_backpage_routing() -> None:
+    seen_urls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        cinfo = body["cinfo"]
+        seen_urls.append((str(request.url), cinfo))
+        if str(request.url) == NIFTY_INDICES_TRI_URL:
+            if "NIFTY 50" in cinfo:
+                return httpx.Response(
+                    200,
+                    json=[{"Date": "10 Jan 2025", "TotalReturnsIndex": "34,838.66"}],
+                )
+            return httpx.Response(200, json=[])
+        if str(request.url) == NIFTY_INDICES_HIST_URL:
+            return httpx.Response(
+                200,
+                json=[{"HistoricalDate": "10 Jan 2025", "CLOSE": "5,929.13"}],
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(transport=transport) as client:
+        eq = fetch_nifty_index_series(
+            "NIFTY 50",
+            start_date=date(2025, 1, 1),
+            end_date=date(2025, 1, 15),
+            http_client=client,
+        )
+        assert float(eq.bars["Close"].iloc[0]) == pytest.approx(34_838.66)
+
+        gilt = fetch_nifty_index_series(
+            "NIFTY 5YR BENCHMARK G-SEC",
+            start_date=date(2025, 1, 1),
+            end_date=date(2025, 1, 15),
+            http_client=client,
+        )
+        assert float(gilt.bars["Close"].iloc[0]) == pytest.approx(5_929.13)
+
+    assert any(u == NIFTY_INDICES_HIST_URL for u, _ in seen_urls)
+    assert all(u == NIFTY_INDICES_TRI_URL for u, c in seen_urls if "NIFTY 50" in c)

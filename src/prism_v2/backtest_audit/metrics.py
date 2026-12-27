@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import date, datetime
 
 import numpy as np
@@ -11,20 +11,7 @@ import numpy.typing as npt
 
 from prism_v2.backtest_audit.contracts import BacktestValidationError, StrategyMetrics
 
-_XIRR_LOG_GRID: tuple[float, ...] = (
-    -500.0,
-    -200.0,
-    -80.0,
-    -30.0,
-    -15.0,
-    -7.0,
-    -4.0,
-    -2.5,
-    -1.4,
-    -0.7,
-    -0.3,
-    -0.1,
-    -0.02,
+_XIRR_POS_GRID: tuple[float, ...] = (
     0.0,
     0.02,
     0.05,
@@ -42,6 +29,24 @@ _XIRR_LOG_GRID: tuple[float, ...] = (
     400.0,
     650.0,
 )
+_XIRR_NEG_GRID: tuple[float, ...] = (
+    0.0,
+    -0.02,
+    -0.05,
+    -0.10,
+    -0.25,
+    -0.50,
+    -0.90,
+    -1.5,
+    -2.5,
+    -4.0,
+    -7.0,
+    -15.0,
+    -30.0,
+    -80.0,
+    -200.0,
+    -500.0,
+)
 
 
 def _check_finite_num(val: object, name: str) -> float:
@@ -54,7 +59,7 @@ def _check_finite_num(val: object, name: str) -> float:
 
 
 def compute_xirr(cashflows: Sequence[tuple[date, float]]) -> float:
-    """Solve Act/365.25 annualized IRR in u=ln(1+r) space via safeguarded bisection."""
+    """Solve Act/365.25 annualized IRR in u=ln(1+r) space with zero-overflow dual anchors."""
     if len(cashflows) < 2:
         raise BacktestValidationError("compute_xirr requires at least 2 dated cashflows")
 
@@ -83,43 +88,69 @@ def compute_xirr(cashflows: Sequence[tuple[date, float]]) -> float:
     if (d_last - d0).days <= 0:
         raise BacktestValidationError("compute_xirr requires non-zero calendar date span")
 
-    terms = [((dt - d0).days / 365.25, amt) for dt, amt in ordered]
+    # Discount from d0 for u >= 0 (exp <= 1) and compound from d_last for u < 0 (exp <= 1).
+    terms_pos = [((dt - d0).days / 365.25, amt) for dt, amt in ordered]
+    terms_neg = [((d_last - dt).days / 365.25, amt) for dt, amt in ordered]
 
-    def _npv_u(u_rate: float) -> float:
+    def _eval_pos(u_rate: float) -> float:
         total = 0.0
-        for years, amt in terms:
+        for years, amt in terms_pos:
             exponent = -years * u_rate
-            if exponent > 700.0:
-                total += math.copysign(1e300, amt)
-            elif exponent < -700.0:
-                continue
-            else:
+            if exponent > -700.0:
                 total += amt * math.exp(exponent)
         return total
 
-    prev_u = _XIRR_LOG_GRID[0]
-    prev_val = _npv_u(prev_u)
-    if abs(prev_val) < 1e-10:
-        return math.expm1(prev_u)
+    def _eval_neg(u_rate: float) -> float:
+        total = 0.0
+        for tau, amt in terms_neg:
+            exponent = tau * u_rate
+            if exponent > -700.0:
+                total += amt * math.exp(exponent)
+        return total
 
-    bracket: tuple[float, float] | None = None
-    for cand_u in _XIRR_LOG_GRID[1:]:
-        cand_val = _npv_u(cand_u)
-        if abs(cand_val) < 1e-10:
-            return math.expm1(cand_u)
-        if (prev_val > 0.0 and cand_val < 0.0) or (prev_val < 0.0 and cand_val > 0.0):
-            bracket = (prev_u, cand_u)
-            break
-        prev_u, prev_val = cand_u, cand_val
+    f0 = _eval_pos(0.0)
+    if abs(f0) < 1e-10:
+        return 0.0
 
-    if bracket is None:
+    def _scan_grid(
+        grid: Sequence[float], eval_fn: Callable[[float], float]
+    ) -> tuple[float, float, float] | None:
+        prev_u = grid[0]
+        prev_v = f0
+        for cand_u in grid[1:]:
+            cand_v = eval_fn(cand_u)
+            if abs(cand_v) < 1e-10:
+                return (cand_u, cand_u, cand_u)
+            if (prev_v > 0.0 and cand_v < 0.0) or (prev_v < 0.0 and cand_v > 0.0):
+                lo_u, hi_u = (prev_u, cand_u) if prev_u <= cand_u else (cand_u, prev_u)
+                return (lo_u, hi_u, cand_u)
+            prev_u, prev_v = cand_u, cand_v
+        return None
+
+    pos_match = _scan_grid(_XIRR_POS_GRID, _eval_pos)
+    neg_match = _scan_grid(_XIRR_NEG_GRID, _eval_neg)
+
+    chosen: tuple[float, float, Callable[[float], float]] | None = None
+    if pos_match is not None and neg_match is not None:
+        if abs(pos_match[2]) <= abs(neg_match[2]):
+            chosen = (pos_match[0], pos_match[1], _eval_pos)
+        else:
+            chosen = (neg_match[0], neg_match[1], _eval_neg)
+    elif pos_match is not None:
+        chosen = (pos_match[0], pos_match[1], _eval_pos)
+    elif neg_match is not None:
+        chosen = (neg_match[0], neg_match[1], _eval_neg)
+
+    if chosen is None:
         raise BacktestValidationError("compute_xirr failed to bracket a real annualized rate")
 
-    lo, hi = bracket
-    f_lo = _npv_u(lo)
+    lo, hi, eval_fn = chosen
+    if lo == hi:
+        return math.expm1(lo)
+    f_lo = eval_fn(lo)
     for _ in range(120):
         mid = 0.5 * (lo + hi)
-        f_mid = _npv_u(mid)
+        f_mid = eval_fn(mid)
         if abs(f_mid) < 1e-10 or abs(hi - lo) < 1e-12:
             return math.expm1(mid)
         if (f_lo > 0.0 and f_mid > 0.0) or (f_lo < 0.0 and f_mid < 0.0):

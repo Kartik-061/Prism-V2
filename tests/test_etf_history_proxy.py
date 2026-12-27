@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
+import httpx
 import pandas as pd
 import pytest
 
@@ -14,6 +15,7 @@ from prism_v2.market_data.tri_history import (
     build_backward_chained_proxy,
     compute_inr_silver_proxy,
     import_rbi_rate_csv,
+    repair_yfinance_double_divided_splits,
     validate_split_continuity,
 )
 
@@ -160,7 +162,9 @@ def test_rbi_rate_csv_secondary_fallback_parser(tmp_path: Path) -> None:
     assert float(df["Close"].iloc[-1]) > 106.0
 
 
-def test_store_gilt_silver_rbi_fallback_and_universe_history(tmp_path: Path) -> None:
+def test_store_gilt_silver_rbi_fallback_and_universe_history(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
     rbi_csv = tmp_path / "rbi.csv"
     rbi_csv.write_text(
         "Date,RatePct\n2023-01-01,6.25\n2024-01-01,6.50\n2024-02-01,6.50\n",
@@ -202,9 +206,12 @@ def test_store_gilt_silver_rbi_fallback_and_universe_history(tmp_path: Path) -> 
         }
         return mapping[symbol]
 
+    offline_http = httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(503)))
+    request.addfinalizer(offline_http.close)
     store = HistoricalDataStore(
         cache_dir=tmp_path / "cache",
         yf_fetcher=fake_yf,
+        http_client=offline_http,
         index_csv_overrides={
             "Nifty 5 yr Benchmark G-Sec": gilt_csv,
             "NIFTY 50": n50_csv,
@@ -319,4 +326,39 @@ def test_missing_live_start_bridges_return_without_zero_flattening() -> None:
     p_22 = float(stitched.bars.loc[pd.Timestamp("2022-02-22"), "Close"])
     expected_p_22 = 62.50 / (104.0 / 100.0) ** 0.5
     assert p_22 == pytest.approx(expected_p_22, rel=1e-4)
+
+
+def test_repair_yfinance_double_divided_splits_fixes_exdate_glitch_only() -> None:
+    dates = pd.to_datetime(["2019-12-18", "2019-12-19", "2019-12-20", "2019-12-23"])
+    glitched = pd.DataFrame(
+        {
+            "Open": [129.00, 12.92, 13.49, 131.20],
+            "High": [129.50, 13.05, 13.55, 131.50],
+            "Low": [128.50, 12.88, 13.00, 129.50],
+            "Close": [129.25, 13.02, 13.034, 129.93],
+            "Volume": [1000.0, 2000.0, 2000.0, 1500.0],
+            "Stock Splits": [0.0, 10.0, 0.0, 0.0],
+        },
+        index=dates,
+    )
+    repaired = repair_yfinance_double_divided_splits(glitched)
+    validate_split_continuity(repaired, "NIFTYBEES.NS")
+    assert float(repaired.loc[pd.Timestamp("2019-12-19"), "Close"]) == pytest.approx(130.20)
+    assert float(repaired.loc[pd.Timestamp("2019-12-20"), "Close"]) == pytest.approx(130.34)
+
+    # True unadjusted split that does NOT snap back stays broken & fails validate_split_continuity!
+    permanent_unadjusted = pd.DataFrame(
+        {
+            "Open": [1290.0, 129.2, 130.0, 131.0],
+            "High": [1295.0, 130.5, 131.0, 132.0],
+            "Low": [1285.0, 128.8, 129.0, 130.0],
+            "Close": [1292.5, 130.2, 130.34, 129.93],
+            "Volume": [1000.0, 2000.0, 2000.0, 1500.0],
+            "Stock Splits": [0.0, 10.0, 0.0, 0.0],
+        },
+        index=dates,
+    )
+    untouched = repair_yfinance_double_divided_splits(permanent_unadjusted)
+    with pytest.raises(HistoricalFetchError, match="split"):
+        validate_split_continuity(untouched, "NIFTYBEES.NS")
 

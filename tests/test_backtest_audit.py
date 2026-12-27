@@ -571,3 +571,23 @@ def test_reconciled_metrics_collision_carryforward_reporting_and_bounds(
             ),
             universe_history=short_univ,
         )
+
+
+def test_compute_xirr_long_15y_sip_has_zero_overflow_and_accurate_root() -> None:
+    # 184 monthly -20k inflows (2011..2026) -> +11.245M terminal exit must yield ~+12.7%, not -1.0!
+    sip_dates: list[date] = []
+    yr, mo = 2011, 4
+    while (yr, mo) <= (2026, 7):
+        sip_dates.append(date(yr, mo, 1))
+        mo += 1
+        if mo > 12:
+            mo = 1
+            yr += 1
+    cfs_pos = [(dt, -20_000.0) for dt in sip_dates] + [(date(2026, 12, 24), 11_245_136.0)]
+    xirr_pos = compute_xirr(cfs_pos)
+    assert 0.10 < xirr_pos < 0.20
+
+    # Deeply negative 15-year return (-20k * 184 = 3.68M invested -> 1.5M terminal exit)
+    cfs_neg = [(dt, -20_000.0) for dt in sip_dates] + [(date(2026, 12, 24), 1_500_000.0)]
+    xirr_neg = compute_xirr(cfs_neg)
+    assert -0.20 < xirr_neg < -0.05

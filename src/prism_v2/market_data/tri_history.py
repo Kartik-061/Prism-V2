@@ -28,7 +28,10 @@ from prism_v2.market_data.universe import (
 )
 
 NIFTY_INDICES_TRI_URL = (
-    "https://www.niftyindices.com/Backpage.aspx/getTotalReturnIndexString"
+    "https://www.niftyindices.com/BackPage/getTotalReturnIndexString"
+)
+NIFTY_INDICES_HIST_URL = (
+    "https://www.niftyindices.com/BackPage/getHistoricaldatatabletoString"
 )
 SPLIT_DROP_THRESHOLD = -0.45
 SPLIT_JUMP_THRESHOLD = 0.80
@@ -37,14 +40,24 @@ LIQUIDCASE_ANNUAL_TER = 0.0025
 GILT5Y_ANNUAL_TER = 0.0010
 
 _INDEX_NAME_PATTERN = re.compile(r"^[A-Za-z0-9 &._-]+$")
+_DEBT_HIST_INDEX_NAMES = frozenset(
+    {
+        "NIFTY 1D RATE INDEX",
+        "NIFTY 5YR BENCHMARK G-SEC",
+        "NIFTY 5YR BENCHMARK G-SEC INDEX",
+        "NIFTY 5 YR BENCHMARK G-SEC",
+    }
+)
 _NIFTY_HEADERS = {
+    "Accept": "application/json, text/javascript, */*; q=0.01",
     "Content-Type": "application/json; charset=UTF-8",
+    "Origin": "https://www.niftyindices.com",
+    "Referer": "https://www.niftyindices.com/reports/historical-data",
     "X-Requested-With": "XMLHttpRequest",
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     ),
-    "Referer": "https://www.niftyindices.com/reports/historical-data",
 }
 
 _DATE_CANDIDATES = ("HistoricalDate", "Date", "DATE", "trade_date", "date")
@@ -191,6 +204,12 @@ def fetch_nifty_index_series(
     all_rows: list[tuple[pd.Timestamp, float]] = []
     cursor = start_date
 
+    endpoint = (
+        NIFTY_INDICES_HIST_URL
+        if clean_name.upper() in _DEBT_HIST_INDEX_NAMES
+        else NIFTY_INDICES_TRI_URL
+    )
+
     def _post_chunk(client: httpx.Client, win_start: date, win_end: date) -> list[object]:
         start_str = win_start.strftime("%d-%b-%Y")
         end_str = win_end.strftime("%d-%b-%Y")
@@ -199,19 +218,23 @@ def fetch_nifty_index_series(
             f"'endDate':'{end_str}','indexName':'{clean_name}'}}"
         )
         resp = client.post(
-            NIFTY_INDICES_TRI_URL,
+            endpoint,
             headers=_NIFTY_HEADERS,
             json={"cinfo": cinfo},
             timeout=timeout_seconds,
         )
         resp.raise_for_status()
-        outer = resp.json()
-        if not isinstance(outer, Mapping) or "d" not in outer:
-            raise HistoricalFetchError(f"Unexpected niftyindices payload for {clean_name}")
-        inner = json.loads(str(outer["d"]))
-        if not isinstance(inner, list):
-            raise HistoricalFetchError(f"Expected row list from niftyindices for {clean_name}")
-        return inner
+        outer: object = resp.json()
+        if isinstance(outer, str):
+            outer = json.loads(outer)
+        if isinstance(outer, list):
+            return outer
+        if isinstance(outer, Mapping) and "d" in outer:
+            inner = json.loads(str(outer["d"]))
+            if not isinstance(inner, list):
+                raise HistoricalFetchError(f"Expected row list from niftyindices for {clean_name}")
+            return inner
+        raise HistoricalFetchError(f"Unexpected niftyindices payload for {clean_name}")
 
     own_client = http_client is None
     client = (
@@ -355,21 +378,73 @@ def import_rbi_rate_csv(csv_path: Path) -> pd.DataFrame:
     return normalize_ohlcv_dataframe(raw_out, default_volume=0.0)
 
 
+def repair_yfinance_double_divided_splits(df: pd.DataFrame) -> pd.DataFrame:
+    """Repair Yahoo ex-split double-division glitches where 1-3 bars dip 1/r then snap back."""
+    frame = df.copy()
+    if "Stock Splits" not in frame.columns or "Close" not in frame.columns or len(frame) < 3:
+        return frame
+
+    splits = pd.to_numeric(frame["Stock Splits"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    closes = _coerce_numeric_series(frame["Close"]).to_numpy(dtype=float, copy=True)
+    price_cols = [c for c in ("Open", "High", "Low", "Close") if c in frame.columns]
+    n = len(frame)
+
+    for i in range(1, n - 1):
+        ratio = splits[i]
+        if not math.isfinite(ratio) or ratio <= 1.0:
+            continue
+        prev_c = closes[i - 1]
+        curr_c = closes[i]
+        if (
+            not math.isfinite(prev_c)
+            or not math.isfinite(curr_c)
+            or prev_c <= 0.0
+            or curr_c <= 0.0
+        ):
+            continue
+        if abs((prev_c / ratio) / curr_c - 1.0) > 0.15:
+            continue
+
+        snap_j: int | None = None
+        for j in range(i + 1, min(n, i + 4)):
+            rec_c = closes[j]
+            if not math.isfinite(rec_c) or rec_c <= 0.0:
+                continue
+            if abs((curr_c * ratio) / rec_c - 1.0) <= 0.18:
+                if all(
+                    math.isfinite(closes[k])
+                    and closes[k] > 0.0
+                    and abs((closes[k] * ratio) / prev_c - 1.0) <= 0.18
+                    for k in range(i, j)
+                ):
+                    snap_j = j
+                break
+
+        if snap_j is not None:
+            for col in price_cols:
+                col_idx = frame.columns.get_loc(col)
+                if isinstance(col_idx, int):
+                    vals = _coerce_numeric_series(frame.iloc[:, col_idx]).to_numpy(dtype=float)
+                    frame.iloc[i:snap_j, col_idx] = vals[i:snap_j] * ratio
+            closes[i:snap_j] = closes[i:snap_j] * ratio
+
+    return frame
+
+
 def _default_yfinance_fetcher(symbol: str, start_date: date, end_date: date) -> pd.DataFrame:
-    """Lazy-import yfinance and fetch split-adjusted daily OHLCV."""
+    """Lazy-import yfinance and fetch split-adjusted daily OHLCV with split-glitch repair."""
     import yfinance as yf
 
     end_exclusive = end_date + timedelta(days=1)
-    df = yf.download(
-        symbol,
+    df = yf.Ticker(symbol).history(
         start=start_date.isoformat(),
         end=end_exclusive.isoformat(),
         auto_adjust=True,
-        progress=False,
+        actions=True,
     )
     if df is None or df.empty:
         raise HistoricalFetchError(f"yfinance returned no data for {symbol}")
-    return cast(pd.DataFrame, df)
+    return repair_yfinance_double_divided_splits(cast(pd.DataFrame, df))
 
 
 def compute_inr_silver_proxy(
@@ -639,14 +714,19 @@ class HistoricalDataStore:
     ) -> HistoricalSeries:
         live_start = pd.Timestamp(live_bars.index[0]).date()
         proxy_fetch_end = live_start + timedelta(days=7)
-        idx_bars = self._load_index("Nifty 5 yr Benchmark G-Sec", start_date, proxy_fetch_end)
+        idx_name = (
+            "Nifty 5 yr Benchmark G-Sec"
+            if "Nifty 5 yr Benchmark G-Sec" in self._index_csv_overrides
+            else "NIFTY 5YR BENCHMARK G-SEC"
+        )
+        idx_bars = self._load_index(idx_name, start_date, proxy_fetch_end)
         return build_backward_chained_proxy(
             "GILT5YBEES.NS",
             live_bars=live_bars,
             proxy_bars=idx_bars,
             annual_ter=GILT5Y_ANNUAL_TER,
             methodology=(
-                "Nifty 5 yr Benchmark G-Sec less 0.10% annual TER, backward return-chained "
+                "NIFTY 5YR BENCHMARK G-SEC less 0.10% annual TER, backward return-chained "
                 "from GILT5YBEES first verified close"
             ),
         )
