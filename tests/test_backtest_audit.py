@@ -591,3 +591,59 @@ def test_compute_xirr_long_15y_sip_has_zero_overflow_and_accurate_root() -> None
     cfs_neg = [(dt, -20_000.0) for dt in sip_dates] + [(date(2026, 12, 24), 1_500_000.0)]
     xirr_neg = compute_xirr(cfs_neg)
     assert -0.20 < xirr_neg < -0.05
+
+
+def test_align_common_dates_rejects_outage_gap_and_excessive_missing_days() -> None:
+    from prism_v2.backtest_audit.contracts import BacktestDataError
+
+    bdays = [ts.date() for ts in pd.bdate_range("2020-01-01", "2020-10-30")]
+    full_px = [100.0 + 0.05 * i for i in range(len(bdays))]
+    base_univ: dict[str, HistoricalSeries] = {}
+    for sym, orig in [
+        ("NIFTYBEES.NS", HistoryOrigin.EXCHANGE_LIVE_ETF),
+        ("JUNIORBEES.NS", HistoryOrigin.EXCHANGE_LIVE_ETF),
+        ("MON100.NS", HistoryOrigin.EXCHANGE_LIVE_ETF),
+        ("GOLDBEES.NS", HistoryOrigin.EXCHANGE_LIVE_ETF),
+        ("SILVERBEES.NS", HistoryOrigin.EXCHANGE_LIVE_ETF),
+        ("LIQUIDCASE.NS", HistoryOrigin.PROXY_HISTORY),
+        ("GILT5YBEES.NS", HistoryOrigin.EXCHANGE_LIVE_ETF),
+        ("NIFTY50_TRI", HistoryOrigin.EXCHANGE_OFFICIAL_TRI),
+        ("NIFTYNEXT50_TRI", HistoryOrigin.EXCHANGE_OFFICIAL_TRI),
+    ]:
+        base_univ[sym] = _make_hist_series(sym, bdays, full_px, full_px, origin=orig)
+
+    # (a) >30 calendar-day internal hole in LIQUIDCASE covered by NIFTY50_TRI fails cleanly
+    hole_univ = dict(base_univ)
+    hole_mask = [not (date(2020, 1, 28) <= d <= date(2020, 8, 12)) for d in bdays]
+    hole_dates = [d for d, keep in zip(bdays, hole_mask, strict=True) if keep]
+    hole_px = [px for px, keep in zip(full_px, hole_mask, strict=True) if keep]
+    hole_univ["LIQUIDCASE.NS"] = _make_hist_series(
+        "LIQUIDCASE.NS", hole_dates, hole_px, hole_px, origin=HistoryOrigin.PROXY_HISTORY
+    )
+    with pytest.raises(BacktestDataError, match="gap"):
+        run_backtest(
+            BacktestScenario(
+                name="Internal outage hole",
+                initial_seed=100_000.0,
+                monthly_deposit=20_000.0,
+            ),
+            universe_history=hole_univ,
+        )
+
+    # (b) >15% scattered missing NIFTY50_TRI days raises BacktestDataError even without 30d hole
+    sparse_univ = dict(base_univ)
+    keep_idx = [i for i in range(len(bdays)) if i % 4 != 1]  # drops 25% of dates (max gap <= 4d)
+    sparse_dates = [bdays[i] for i in keep_idx]
+    sparse_px = [full_px[i] for i in keep_idx]
+    sparse_univ["LIQUIDCASE.NS"] = _make_hist_series(
+        "LIQUIDCASE.NS", sparse_dates, sparse_px, sparse_px, origin=HistoryOrigin.PROXY_HISTORY
+    )
+    with pytest.raises(BacktestDataError, match="missing"):
+        run_backtest(
+            BacktestScenario(
+                name="Scattered >15% missingness",
+                initial_seed=100_000.0,
+                monthly_deposit=20_000.0,
+            ),
+            universe_history=sparse_univ,
+        )

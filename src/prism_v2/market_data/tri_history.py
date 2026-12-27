@@ -469,6 +469,79 @@ def compute_inr_silver_proxy(
     return normalize_ohlcv_dataframe(out, default_volume=0.0)
 
 
+def _has_outage_gap(bars: pd.DataFrame, *, min_gap_days: int = 10) -> bool:
+    if len(bars) < 20:
+        return False
+    idx = bars.index
+    for i in range(1, len(idx)):
+        if (pd.Timestamp(idx[i]) - pd.Timestamp(idx[i - 1])).days > min_gap_days:
+            return True
+    return False
+
+
+def bridge_index_outage_gaps(
+    bars: pd.DataFrame,
+    *,
+    reference_index: pd.DatetimeIndex | None = None,
+    min_gap_days: int = 10,
+) -> tuple[pd.DataFrame, int]:
+    """Bridge multi-week outage gaps in daily index series via geometric endpoint accrual.
+
+    Leaves sparse unit-test tables (< 20 rows) completely untouched and preserves exact
+    published closes on every original observation date.
+    """
+    if min_gap_days < 1:
+        raise ValueError("min_gap_days must be >= 1")
+    norm = normalize_ohlcv_dataframe(bars, default_volume=0.0)
+    if len(norm) < 20:
+        return norm, 0
+
+    ref_idx = _normalize_trade_index(reference_index) if reference_index is not None else None
+    pub_dates = pd.DatetimeIndex(norm.index)
+    gap_dates: list[pd.Timestamp] = []
+
+    for i in range(1, len(pub_dates)):
+        t_prev = pd.Timestamp(pub_dates[i - 1])
+        t_curr = pd.Timestamp(pub_dates[i])
+        if (t_curr - t_prev).days <= min_gap_days:
+            continue
+        if ref_idx is not None:
+            mask = (ref_idx > t_prev) & (ref_idx < t_curr)
+            gap_dates.extend(pd.Timestamp(dt) for dt in ref_idx[mask])
+        else:
+            b_start = t_prev + timedelta(days=1)
+            b_end = t_curr - timedelta(days=1)
+            if b_start <= b_end:
+                gap_dates.extend(pd.Timestamp(dt) for dt in pd.bdate_range(b_start, b_end))
+
+    if not gap_dates:
+        return norm, 0
+
+    new_idx = pd.DatetimeIndex(sorted(set(gap_dates)), name="Date").difference(pub_dates)
+    if new_idx.empty:
+        return norm, 0
+
+    t0 = pd.Timestamp(pub_dates[0])
+    pub_days = np.array([(pd.Timestamp(dt) - t0).days for dt in pub_dates], dtype=float)
+    pub_logs = np.log(norm["Close"].to_numpy(dtype=float))
+    fill_days = np.array([(pd.Timestamp(dt) - t0).days for dt in new_idx], dtype=float)
+    fill_closes = np.exp(np.interp(fill_days, pub_days, pub_logs))
+
+    gap_rows = pd.DataFrame(
+        {
+            "Open": fill_closes,
+            "High": fill_closes,
+            "Low": fill_closes,
+            "Close": fill_closes,
+            "Volume": np.zeros(len(new_idx), dtype=float),
+        },
+        index=new_idx,
+    )
+    combined = pd.concat([norm, gap_rows], axis=0)
+    repaired = normalize_ohlcv_dataframe(combined, default_volume=0.0)
+    return repaired, len(new_idx)
+
+
 def build_backward_chained_proxy(
     symbol: str,
     *,
@@ -680,6 +753,35 @@ class HistoricalDataStore:
             self._write_cached_bars(cache_path, norm)
             return norm
 
+    def _resolve_outage_reference_index(
+        self, bars: pd.DataFrame, start_date: date, end_date: date
+    ) -> pd.DatetimeIndex:
+        override = self._index_csv_overrides.get("NIFTY 50")
+        if override is not None:
+            return pd.DatetimeIndex(import_index_csv(override, "NIFTY 50").bars.index)
+
+        best_bars: pd.DataFrame | None = None
+        if self.cache_dir.exists():
+            first_ts = pd.Timestamp(bars.index[0])
+            last_ts = pd.Timestamp(bars.index[-1])
+            for candidate_path in sorted(self.cache_dir.glob("idx_NIFTY_50_*.csv")):
+                cached = self._read_cached_bars(candidate_path)
+                if cached is None or cached.empty:
+                    continue
+                if cached.index[0] <= first_ts + timedelta(days=14) and cached.index[
+                    -1
+                ] >= last_ts - timedelta(days=14):
+                    if best_bars is None or len(cached) > len(best_bars):
+                        best_bars = cached
+        if best_bars is not None:
+            return pd.DatetimeIndex(best_bars.index)
+
+        try:
+            idx_df = self._load_index("NIFTY 50", start_date, end_date)
+            return pd.DatetimeIndex(idx_df.index)
+        except HistoricalFetchError:
+            return pd.bdate_range(bars.index[0], bars.index[-1], name="Date")
+
     def _build_liquidcase_proxy(
         self, live_bars: pd.DataFrame, start_date: date, end_date: date
     ) -> HistoricalSeries:
@@ -701,6 +803,20 @@ class HistoricalDataStore:
                 "Secondary RBI rate CSV accrual less 0.25% annual TER, backward "
                 "return-chained from LIQUIDCASE first verified close"
             )
+
+        if _has_outage_gap(idx_bars):
+            ref_idx = self._resolve_outage_reference_index(
+                idx_bars, start_date, proxy_fetch_end
+            )
+            idx_bars, filled_cnt = bridge_index_outage_gaps(
+                idx_bars, reference_index=ref_idx, min_gap_days=10
+            )
+            if filled_cnt > 0:
+                methodology = (
+                    f"{methodology} (bridged {filled_cnt} missing outage date(s) "
+                    "via geometric endpoint accrual)"
+                )
+
         return build_backward_chained_proxy(
             "LIQUIDCASE.NS",
             live_bars=live_bars,

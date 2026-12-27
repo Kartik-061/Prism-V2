@@ -44,6 +44,51 @@ from prism_v2.tax_ledger.sqlite_store import SqliteTaxLedger
 from prism_v2.tax_ledger.tax_rules import indian_fy
 
 
+def _validate_alignment_coverage(
+    series_map: Mapping[str, HistoricalSeries],
+    symbols: Sequence[str],
+    dates: Sequence[date],
+) -> None:
+    """Reject aligned windows where any sleeve suffers an unbridged outage vs NIFTY50_TRI."""
+    if "NIFTY50_TRI" not in series_map or len(dates) < 3:
+        return
+    first_dt, last_dt = dates[0], dates[-1]
+    ref_in_window = sorted(
+        ts.date()
+        for ts in series_map["NIFTY50_TRI"].bars.index
+        if first_dt <= ts.date() <= last_dt
+    )
+    if len(ref_in_window) < 5:
+        return
+    for sym in symbols:
+        if sym == "NIFTY50_TRI":
+            continue
+        sym_in_window = sorted(
+            ts.date()
+            for ts in series_map[sym].bars.index
+            if first_dt <= ts.date() <= last_dt
+        )
+        for idx in range(1, len(sym_in_window)):
+            prev_d = sym_in_window[idx - 1]
+            curr_d = sym_in_window[idx]
+            span_days = (curr_d - prev_d).days
+            if span_days > 30 and any(prev_d < ref_d < curr_d for ref_d in ref_in_window):
+                raise BacktestDataError(
+                    f"{sym} has an unbridged {span_days}-day internal data gap "
+                    f"({prev_d}..{curr_d}) while NIFTY50_TRI traded",
+                    details={"symbol": sym, "gap_start": str(prev_d), "gap_end": str(curr_d)},
+                )
+        sym_set = set(sym_in_window)
+        missing_count = sum(1 for ref_d in ref_in_window if ref_d not in sym_set)
+        missing_frac = missing_count / len(ref_in_window)
+        if missing_frac > 0.15:
+            raise BacktestDataError(
+                f"{sym} is missing {missing_count}/{len(ref_in_window)} "
+                f"({missing_frac:.1%}) NIFTY50_TRI sessions inside {first_dt}..{last_dt}",
+                details={"symbol": sym, "missing_fraction": round(missing_frac, 4)},
+            )
+
+
 def _align_common_dates(
     series_map: Mapping[str, HistoricalSeries],
     symbols: Sequence[str],
@@ -69,6 +114,7 @@ def _align_common_dates(
         raise BacktestDataError(
             f"Insufficient aligned bars ({len(dates)}) for T Close -> T+1 Open simulation"
         )
+    _validate_alignment_coverage(series_map, symbols, dates)
     return dates
 
 

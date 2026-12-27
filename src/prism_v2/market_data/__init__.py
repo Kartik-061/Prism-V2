@@ -38,6 +38,7 @@ from prism_v2.market_data.inav import (
 from prism_v2.market_data.tri_history import (
     NIFTY_INDICES_TRI_URL,
     HistoricalDataStore,
+    bridge_index_outage_gaps,
     build_backward_chained_proxy,
     compute_inr_silver_proxy,
     fetch_nifty_index_series,
@@ -84,6 +85,7 @@ __all__ = [
     "SmartApiSession",
     "TaxCategory",
     "UnknownSymbolError",
+    "bridge_index_outage_gaps",
     "build_backward_chained_proxy",
     "compute_inr_silver_proxy",
     "fetch_nifty_index_series",

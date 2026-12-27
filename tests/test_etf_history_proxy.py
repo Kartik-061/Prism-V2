@@ -12,6 +12,7 @@ import pytest
 from prism_v2.market_data.contracts import HistoricalFetchError, HistoryOrigin
 from prism_v2.market_data.tri_history import (
     HistoricalDataStore,
+    bridge_index_outage_gaps,
     build_backward_chained_proxy,
     compute_inr_silver_proxy,
     import_rbi_rate_csv,
@@ -361,4 +362,143 @@ def test_repair_yfinance_double_divided_splits_fixes_exdate_glitch_only() -> Non
     untouched = repair_yfinance_double_divided_splits(permanent_unadjusted)
     with pytest.raises(HistoricalFetchError, match="split"):
         validate_split_continuity(untouched, "NIFTYBEES.NS")
+
+
+def test_bridge_index_outage_gaps_restores_covid_hole_and_spares_sparse_inputs(
+    tmp_path: Path,
+) -> None:
+    # 1. Sparse (<20 rows) inputs with wide gaps must stay completely untouched
+    sparse = _make_ohlcv(
+        ["2020-01-01", "2020-01-02", "2020-06-01", "2020-06-02"],
+        [100.0, 100.02, 102.0, 102.02],
+    )
+    unchanged, filled_sparse = bridge_index_outage_gaps(sparse, min_gap_days=10)
+    assert filled_sparse == 0
+    assert len(unchanged) == 4
+
+    # 2. Realistic daily series (>=20 rows) with a 199-day COVID outage restores missing dates
+    all_bdays = pd.bdate_range("2020-01-01", "2020-09-30")
+    ref_closes = [12_000.0 + i for i in range(len(all_bdays))]
+    ref_df = _make_ohlcv([ts.strftime("%Y-%m-%d") for ts in all_bdays], ref_closes)
+
+    outage_mask = (all_bdays > pd.Timestamp("2020-01-27")) & (
+        all_bdays < pd.Timestamp("2020-08-13")
+    )
+    pub_bdays = all_bdays[~outage_mask]
+    start_ts = pub_bdays[0]
+    pub_vals = [1800.0 * (1.04 ** ((ts - start_ts).days / 365.25)) for ts in pub_bdays]
+    pub_df = _make_ohlcv([ts.strftime("%Y-%m-%d") for ts in pub_bdays], pub_vals)
+
+    repaired, filled_cnt = bridge_index_outage_gaps(
+        pub_df,
+        reference_index=pd.DatetimeIndex(ref_df.index),
+        min_gap_days=10,
+    )
+    expected_gap_cnt = int(outage_mask.sum())
+    assert filled_cnt == expected_gap_cnt
+    assert len(repaired) == len(all_bdays)
+    # Exact geometric endpoint accrual across bridged outage & exact published closes preserved
+    assert float(repaired.loc[pd.Timestamp("2020-01-27"), "Close"]) == pytest.approx(
+        float(pub_df.loc[pd.Timestamp("2020-01-27"), "Close"]), rel=1e-12
+    )
+    mid_ts = pd.Timestamp("2020-05-04")
+    expected_mid = 1800.0 * (1.04 ** ((mid_ts - start_ts).days / 365.25))
+    assert float(repaired.loc[mid_ts, "Close"]) == pytest.approx(expected_mid, rel=1e-9)
+
+    # 3. HistoricalDataStore._build_liquidcase_proxy bridges NSE gap automatically vs NIFTY 50
+    rate_csv = tmp_path / "nifty_1d_outage.csv"
+    rate_rows = ["Date,Close"] + [
+        f"{ts.strftime('%Y-%m-%d')},{val:.6f}" for ts, val in zip(pub_bdays, pub_vals, strict=True)
+    ]
+    rate_rows.append("2024-02-01,2100.000000")
+    rate_csv.write_text("\n".join(rate_rows) + "\n", encoding="utf-8")
+
+    n50_csv = tmp_path / "nifty50_ref.csv"
+    n50_rows = ["Date,TotalReturnsIndex"] + [
+        f"{ts.strftime('%Y-%m-%d')},{val:.2f}"
+        for ts, val in zip(all_bdays, ref_closes, strict=True)
+    ]
+    n50_rows.append("2024-02-01,25000.00")
+    n50_csv.write_text("\n".join(n50_rows) + "\n", encoding="utf-8")
+
+    def fake_yf(symbol: str, start: date, end: date) -> pd.DataFrame:
+        if symbol == "LIQUIDCASE.NS":
+            return _make_ohlcv(["2024-02-01", "2024-02-02"], [100.0, 100.02])
+        raise HistoricalFetchError("Unused")
+
+    store = HistoricalDataStore(
+        cache_dir=tmp_path / "cache",
+        yf_fetcher=fake_yf,
+        index_csv_overrides={"Nifty 1D Rate Index": rate_csv, "NIFTY 50": n50_csv},
+    )
+    stitched = store.get_series(
+        "LIQUIDCASE.NS",
+        mode="proxy_extended_2011",
+        start_date=date(2020, 1, 1),
+        end_date=date(2024, 2, 2),
+    )
+    assert stitched.origin == HistoryOrigin.PROXY_HISTORY
+    assert mid_ts in stitched.bars.index
+    assert "bridged" in (stitched.proxy_methodology or "").lower()
+
+    # 4. Validate min_gap_days, no-gap fast-path, reference_index=None, cache, and bdate fallback
+    with pytest.raises(ValueError, match="min_gap_days"):
+        bridge_index_outage_gaps(pub_df, min_gap_days=0)
+
+    clean_series, zero_filled = bridge_index_outage_gaps(repaired, min_gap_days=10)
+    assert zero_filled == 0
+    assert len(clean_series) == len(repaired)
+
+    # Empty fill when reference_index only covers dates outside outage
+    outside_ref = pd.DatetimeIndex(pub_df.index)
+    still_same, zero_new = bridge_index_outage_gaps(
+        pub_df, reference_index=outside_ref, min_gap_days=10
+    )
+    assert zero_new == 0
+    assert len(still_same) == len(pub_df)
+
+    # reference_index=None bridges via business dates
+    bdate_repaired, bdate_cnt = bridge_index_outage_gaps(pub_df, min_gap_days=10)
+    assert bdate_cnt == expected_gap_cnt
+    assert mid_ts in bdate_repaired.index
+
+    # Cached idx_NIFTY_50_*.csv discovery (no NIFTY 50 override needed)
+    cache_dir_2 = tmp_path / "cache_with_n50"
+    cache_dir_2.mkdir(parents=True, exist_ok=True)
+    cached_n50_df = ref_df.copy()
+    cached_n50_df.loc[pd.Timestamp("2024-02-01")] = [25000.0, 25000.0, 25000.0, 25000.0, 0.0]
+    cached_n50_df.to_csv(cache_dir_2 / "idx_NIFTY_50_2020-01-01_2024-02-10.csv", index_label="Date")
+    store_cached_n50 = HistoricalDataStore(
+        cache_dir=cache_dir_2,
+        yf_fetcher=fake_yf,
+        index_csv_overrides={"Nifty 1D Rate Index": rate_csv},
+    )
+    stitched_cached = store_cached_n50.get_series(
+        "LIQUIDCASE.NS",
+        mode="proxy_extended_2011",
+        start_date=date(2020, 1, 1),
+        end_date=date(2024, 2, 2),
+    )
+    assert mid_ts in stitched_cached.bars.index
+
+    # Offline fallback when no NIFTY 50 cache/override exists and HTTP fails -> bdate_range
+    offline_client = httpx.Client(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(503, text="offline"))
+    )
+    try:
+        store_bdate = HistoricalDataStore(
+            cache_dir=tmp_path / "cache_no_n50",
+            yf_fetcher=fake_yf,
+            http_client=offline_client,
+            index_csv_overrides={"Nifty 1D Rate Index": rate_csv},
+        )
+        stitched_bdate = store_bdate.get_series(
+            "LIQUIDCASE.NS",
+            mode="proxy_extended_2011",
+            start_date=date(2020, 1, 1),
+            end_date=date(2024, 2, 2),
+        )
+        assert mid_ts in stitched_bdate.bars.index
+    finally:
+        offline_client.close()
 
