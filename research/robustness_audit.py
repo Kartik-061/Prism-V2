@@ -22,10 +22,12 @@ import pandas as pd
 
 from prism_v2.backtest_audit.benchmarks import simulate_tri_benchmark
 from prism_v2.backtest_audit.contracts import (
+    BacktestDataError,
     BacktestResult,
     BacktestScenario,
     BenchmarkResult,
     HistoryMode,
+    LiquidationAudit,
 )
 from prism_v2.backtest_audit.engine import (
     _align_common_dates,
@@ -36,7 +38,10 @@ from prism_v2.backtest_audit.engine import (
     _make_close_quotes,
     run_backtest,
 )
-from prism_v2.backtest_audit.metrics import compute_daily_twr_series
+from prism_v2.backtest_audit.metrics import (
+    compute_daily_twr_series,
+    compute_strategy_metrics,
+)
 from prism_v2.market_data.contracts import HistoricalSeries, HistoryOrigin, TaxCategory
 from prism_v2.market_data.tri_history import (
     GILT5Y_ANNUAL_TER,
@@ -323,6 +328,422 @@ def build_covid_restored_universe(
     out = dict(raw_univ_2011)
     out["LIQUIDCASE.NS"] = repaired_liq
     return out, bridged_1d_bars, filled_count
+
+
+# ---------------------------------------------------------------------------
+# TRUE BLIND FIXED-SPLIT CONTROLS (IGNORES HOLDINGS & PORTFOLIO DRIFT)
+# ---------------------------------------------------------------------------
+def _allocate_bucket_deposit(
+    target_cash: dict[str, float],
+    active_syms: Sequence[str],
+    weights: Mapping[str, float],
+    deposit: float,
+) -> None:
+    """Credit deposit strictly by fixed target weights into per-sleeve buckets."""
+    allocated = 0.0
+    for sym in active_syms[:-1]:
+        piece = deposit * weights[sym]
+        target_cash[sym] += piece
+        allocated += piece
+    target_cash[active_syms[-1]] += deposit - allocated
+
+
+def _scale_buckets_for_tax(
+    target_cash: dict[str, float],
+    cash_before: float,
+    paid: float,
+) -> None:
+    """Scale per-sleeve buckets proportionally after interim March 31 tax payment."""
+    if paid <= 0.0:
+        return
+    rem_cash = max(0.0, cash_before - paid)
+    if cash_before <= 0.0 or rem_cash <= 0.0:
+        for sym in target_cash:
+            target_cash[sym] = 0.0
+        return
+    scale = rem_cash / cash_before
+    for sym in target_cash:
+        target_cash[sym] *= scale
+    diff = rem_cash - sum(target_cash.values())
+    if abs(diff) > 1e-12:
+        largest_sym = max(target_cash, key=lambda s: target_cash[s])
+        target_cash[largest_sym] = max(0.0, target_cash[largest_sym] + diff)
+
+
+def _fill_from_bucket_buy(
+    ledger: SqliteTaxLedger,
+    target_cash: dict[str, float],
+    *,
+    exec_date: date,
+    symbol: str,
+    exec_price: float,
+    stat_mult: float,
+    min_ticket_value: float,
+    max_planned_shares: int | None,
+    external_ref: str,
+    notes: str,
+) -> tuple[int, float]:
+    """Execute BUY using strictly that sleeve's blind cash bucket (allow_negative_cash=False)."""
+    ledger_cash = ledger.get_portfolio_state().cash_balance
+    bucket_avail = min(max(0.0, target_cash[symbol]), ledger_cash)
+    eff_unit = exec_price * (1.0 + stat_mult)
+    raw_shares = math.floor((bucket_avail + 1e-9) / eff_unit)
+    shares = min(raw_shares, max_planned_shares) if max_planned_shares is not None else raw_shares
+    while shares > 0:
+        notional = shares * exec_price
+        stat = round(notional * stat_mult, 2)
+        if notional + stat <= bucket_avail:
+            break
+        shares -= 1
+    if shares <= 0:
+        return 0, 0.0
+    notional = shares * exec_price
+    if min_ticket_value > 0.0 and notional < min_ticket_value:
+        return 0, 0.0
+    stat = round(notional * stat_mult, 2)
+    ledger.record_fill(
+        FillRequest(
+            trade_date=exec_date,
+            symbol=symbol,
+            side="BUY",
+            shares=shares,
+            fill_price=exec_price,
+            statutory_cost=stat,
+            external_ref=external_ref,
+            notes=notes,
+        ),
+        allow_negative_cash=False,
+    )
+    target_cash[symbol] = max(0.0, target_cash[symbol] - (notional + stat))
+    return shares, notional
+
+
+def _execute_blind_fixed_split(
+    scenario: BacktestScenario,
+    universe_history: Mapping[str, HistoricalSeries],
+    *,
+    per_sleeve_min_ticket: float = 0.0,
+) -> tuple[BacktestResult, npt.NDArray[np.float64]]:
+    """Run T Close -> T+1 Open simulation splitting every SIP by fixed weights, ignoring drift."""
+    weights = resolve_target_weights(
+        scenario.variant, custom_weights=scenario.custom_weights
+    )
+    active_syms = [sym for sym, w in weights.items() if w > 0.0]
+    benchmark_syms = [b for b in ("NIFTY50_TRI", "NIFTYNEXT50_TRI") if b in universe_history]
+    alignment_syms = [*active_syms, *benchmark_syms]
+    dates = _align_common_dates(
+        universe_history, alignment_syms, scenario.start_date, scenario.end_date
+    )
+
+    used_origins = {sym: universe_history[sym].origin for sym in alignment_syms}
+    has_proxy = any(orig == HistoryOrigin.PROXY_HISTORY for orig in used_origins.values())
+    proxy_labels = tuple(
+        f"[PROXY_HISTORY] {sym}: {universe_history[sym].proxy_start}.."
+        f"{universe_history[sym].proxy_end} ({universe_history[sym].proxy_methodology})"
+        for sym in alignment_syms
+        if universe_history[sym].origin == HistoryOrigin.PROXY_HISTORY
+    )
+
+    cfg = scenario.rebalance_config
+    buy_stat_mult = cfg.buy_statutory_bps / 10_000.0
+    sell_stat_mult = cfg.sell_statutory_bps / 10_000.0
+    harvest_triggers = _build_march_harvest_bars(dates, scenario)
+    sip_schedule = _build_sip_schedule(dates, scenario, harvest_triggers=harvest_triggers)
+
+    cf_stcl: list[tuple[int, float]] = []
+    cf_ltcl: list[tuple[int, float]] = []
+
+    def _consume(tranches: list[tuple[int, float]], used: float) -> None:
+        rem = used
+        while tranches and rem > 1e-12:
+            yr, amt = tranches[0]
+            if amt <= rem + 1e-12:
+                rem -= amt
+                tranches.pop(0)
+            else:
+                tranches[0] = (yr, amt - rem)
+                rem = 0.0
+
+    def _summarize_fy_cf(ledger_obj: SqliteTaxLedger, fy_label: str) -> float:
+        fy_yr = int(fy_label[2:6])
+        cf_stcl[:] = [(y, a) for y, a in cf_stcl if (fy_yr - y) <= 8 and a > 0.0]
+        cf_ltcl[:] = [(y, a) for y, a in cf_ltcl if (fy_yr - y) <= 8 and a > 0.0]
+        av_s = sum(a for _, a in cf_stcl)
+        av_l = sum(a for _, a in cf_ltcl)
+        fy_sum = ledger_obj.summarize_fy_taxes(
+            fy_label,
+            policy=scenario.tax_policy,
+            external_ltcg_used=scenario.external_ltcg_used,
+            prior_carry_forward_stcl=av_s,
+            prior_carry_forward_ltcl=av_l,
+        )
+        if fy_sum.carry_forward_stcl < av_s:
+            _consume(cf_stcl, av_s - fy_sum.carry_forward_stcl)
+        elif fy_sum.carry_forward_stcl > av_s:
+            cf_stcl.append((fy_yr, fy_sum.carry_forward_stcl - av_s))
+        if fy_sum.carry_forward_ltcl < av_l:
+            _consume(cf_ltcl, av_l - fy_sum.carry_forward_ltcl)
+        elif fy_sum.carry_forward_ltcl > av_l:
+            cf_ltcl.append((fy_yr, fy_sum.carry_forward_ltcl - av_l))
+        return round(fy_sum.total_tax, 2)
+
+    n = len(dates)
+    inflows = [0.0] * n
+    tax_outflows = [0.0] * n
+    navs = [0.0] * n
+    pre_tax_cashflows: list[tuple[date, float]] = []
+    after_tax_cashflows: list[tuple[date, float]] = []
+    benchmark_deposits: list[tuple[date, float]] = []
+
+    target_cash: dict[str, float] = {sym: 0.0 for sym in active_syms}
+    pending_sip_deposit: float | None = None
+    pending_harvest_sells: tuple[HarvestLeg, ...] = ()
+    pending_harvest_rebuys: list[tuple[str, int]] = []
+
+    total_turnover = 0.0
+    total_contributed = 0.0
+    interim_taxes_paid = 0.0
+    unpaid_tax_liability = 0.0
+    overnight_gap_adjustments = 0
+    harvest_events = 0
+
+    with SqliteTaxLedger(":memory:") as ledger:
+        for idx, d_t in enumerate(dates):
+            next_rebuys: list[tuple[str, int]] = []
+
+            if pending_sip_deposit is not None:
+                dep_amt = pending_sip_deposit
+                if dep_amt > 0.0:
+                    ledger.record_cash_deposit(d_t, dep_amt, external_ref=f"bl-dep-{idx}")
+                    _allocate_bucket_deposit(target_cash, active_syms, weights, dep_amt)
+                    inflows[idx] += dep_amt
+                    total_contributed += dep_amt
+                    pre_tax_cashflows.append((d_t, -dep_amt))
+                    after_tax_cashflows.append((d_t, -dep_amt))
+                    benchmark_deposits.append((d_t, dep_amt))
+
+            for h_idx, (h_sym, h_shares) in enumerate(pending_harvest_rebuys):
+                open_px = _bar_val(universe_history[h_sym], d_t, "Open")
+                exec_px = compute_buy_limit_price(open_px, cfg.buy_slippage_bps)
+                filled_sh, filled_notional = _fill_from_bucket_buy(
+                    ledger,
+                    target_cash,
+                    exec_date=d_t,
+                    symbol=h_sym,
+                    exec_price=exec_px,
+                    stat_mult=buy_stat_mult,
+                    min_ticket_value=0.0,
+                    max_planned_shares=h_shares,
+                    external_ref=f"bl-hr-{idx}-{h_idx}-{h_sym}",
+                    notes="T+2 Open Blind Harvest REBUY",
+                )
+                if filled_sh < h_shares:
+                    overnight_gap_adjustments += 1
+                total_turnover += filled_notional
+
+            if pending_sip_deposit is not None:
+                for b_idx, sym in enumerate(active_syms):
+                    open_px = _bar_val(universe_history[sym], d_t, "Open")
+                    exec_px = compute_buy_limit_price(open_px, cfg.buy_slippage_bps)
+                    _sh, filled_notional = _fill_from_bucket_buy(
+                        ledger,
+                        target_cash,
+                        exec_date=d_t,
+                        symbol=sym,
+                        exec_price=exec_px,
+                        stat_mult=buy_stat_mult,
+                        min_ticket_value=per_sleeve_min_ticket,
+                        max_planned_shares=None,
+                        external_ref=f"bl-buy-{idx}-{b_idx}-{sym}",
+                        notes="T+1 Open Blind Fixed-Split BUY",
+                    )
+                    total_turnover += filled_notional
+                pending_sip_deposit = None
+
+            for s_idx, h_leg in enumerate(pending_harvest_sells):
+                open_px = _bar_val(universe_history[h_leg.symbol], d_t, "Open")
+                sell_px = compute_sell_limit_price(open_px, cfg.sell_slippage_bps)
+                notional = h_leg.shares * sell_px
+                stat = round(notional * sell_stat_mult + cfg.sell_dp_fee, 2)
+                if notional > stat:
+                    ledger.record_fill(
+                        FillRequest(
+                            trade_date=d_t,
+                            symbol=h_leg.symbol,
+                            side="SELL",
+                            shares=h_leg.shares,
+                            fill_price=sell_px,
+                            statutory_cost=stat,
+                            external_ref=f"bl-hs-{idx}-{s_idx}-{h_leg.symbol}",
+                            notes="T+1 Open Blind Harvest SELL",
+                        )
+                    )
+                    target_cash[h_leg.symbol] += notional - stat
+                    total_turnover += notional
+                    next_rebuys.append((h_leg.symbol, h_leg.shares))
+                    harvest_events += 1
+
+            pending_harvest_sells = ()
+            pending_harvest_rebuys = next_rebuys
+
+            if idx < n - 1 and indian_fy(dates[idx + 1]) != indian_fy(d_t):
+                ending_fy = indian_fy(d_t)
+                fy_tax_due = _summarize_fy_cf(ledger, ending_fy)
+                if fy_tax_due > 0.0:
+                    if scenario.tax_settlement_mode == "internal_cash":
+                        cash_now = ledger.get_portfolio_state().cash_balance
+                        paid = min(cash_now, fy_tax_due)
+                        if paid > 0.0:
+                            ledger.record_tax_payment(
+                                d_t,
+                                paid,
+                                external_ref=f"bl-tax-{ending_fy}",
+                                notes=f"Blind control FY settlement {ending_fy}",
+                            )
+                            _scale_buckets_for_tax(target_cash, cash_now, paid)
+                            tax_outflows[idx] += paid
+                            interim_taxes_paid += paid
+                            pre_tax_cashflows.append((d_t, paid))
+                        rem_unpaid = max(0.0, fy_tax_due - paid)
+                        unpaid_tax_liability += (
+                            0.0 if rem_unpaid < 0.005 else round(rem_unpaid, 2)
+                        )
+                    else:
+                        interim_taxes_paid += fy_tax_due
+                        after_tax_cashflows.append((d_t, -fy_tax_due))
+
+            state_t = ledger.get_portfolio_state()
+            assert abs(sum(target_cash.values()) - state_t.cash_balance) < 1e-4, (
+                f"Bucket cash mismatch on {d_t}: {sum(target_cash.values())} vs "
+                f"{state_t.cash_balance}"
+            )
+            assets_val = sum(
+                state_t.holdings.get(sym, 0) * _bar_val(universe_history[sym], d_t, "Close")
+                for sym in active_syms
+            )
+            navs[idx] = assets_val + state_t.cash_balance
+
+            if idx < n - 1:
+                if idx in sip_schedule:
+                    pending_sip_deposit = sip_schedule[idx]
+                if idx in harvest_triggers:
+                    close_quotes_t = _make_close_quotes(universe_history, active_syms, d_t)
+                    eq_quotes_t = {
+                        sym: q
+                        for sym, q in close_quotes_t.items()
+                        if get_instrument(sym).tax_category == TaxCategory.EQUITY_112A
+                    }
+                    h_plan = plan_march_harvest(
+                        ledger,
+                        eq_quotes_t,
+                        d_t,
+                        external_ltcg_used=scenario.external_ltcg_used,
+                        min_ticket_value=cfg.min_ticket_value,
+                        require_live_quotes=False,
+                        next_trading_date=dates[idx + 2] if idx + 2 < n else None,
+                        policy=scenario.tax_policy,
+                    )
+                    sell_legs = tuple(leg for leg in h_plan.legs if leg.action == "SELL")
+                    if sell_legs:
+                        pending_harvest_sells = sell_legs
+
+        final_dt = dates[-1]
+        pre_liq_state = ledger.get_portfolio_state()
+        final_holdings = dict(pre_liq_state.holdings)
+        for sym, sh in final_holdings.items():
+            if sh <= 0:
+                continue
+            close_px = _bar_val(universe_history[sym], final_dt, "Close")
+            sell_px = compute_sell_limit_price(close_px, cfg.sell_slippage_bps)
+            notional = sh * sell_px
+            stat = round(notional * sell_stat_mult + cfg.sell_dp_fee, 2)
+            if notional > 0.0:
+                max_stat = max(0.0, math.floor((notional - 1e-9) * 100.0) / 100.0)
+                eff_stat = min(stat, max_stat)
+                ledger.record_fill(
+                    FillRequest(
+                        trade_date=final_dt,
+                        symbol=sym,
+                        side="SELL",
+                        shares=sh,
+                        fill_price=sell_px,
+                        statutory_cost=eff_stat,
+                        external_ref=f"bl-liq-{sym}",
+                        notes="Terminal exit liquidation",
+                    )
+                )
+                total_turnover += notional
+
+        gross_liq_val = ledger.get_portfolio_state().cash_balance
+        final_fy = indian_fy(final_dt)
+        terminal_exit_tax = _summarize_fy_cf(ledger, final_fy)
+        total_lifetime_tax = interim_taxes_paid + unpaid_tax_liability + terminal_exit_tax
+        net_after_tax_wealth = gross_liq_val - terminal_exit_tax - unpaid_tax_liability
+
+    if not pre_tax_cashflows or min(dt for dt, _ in pre_tax_cashflows) >= final_dt:
+        raise BacktestDataError(
+            "Simulation window has zero investable capital span before final liquidation bar"
+        )
+
+    daily_twr = compute_daily_twr_series(dates, navs, inflows, tax_outflows)
+    pre_cfs = [*pre_tax_cashflows, (final_dt, gross_liq_val)]
+    after_cfs = [*after_tax_cashflows, (final_dt, net_after_tax_wealth)]
+    avg_nav = sum(navs) / len(navs)
+    metrics = compute_strategy_metrics(
+        dates=dates,
+        daily_twr=daily_twr,
+        pre_tax_cashflows=pre_cfs,
+        after_tax_cashflows=after_cfs,
+        total_turnover_notional=total_turnover,
+        average_nav=avg_nav,
+        risk_free_rate=scenario.risk_free_rate,
+    )
+    liquidation = LiquidationAudit(
+        liquidation_date=final_dt,
+        gross_liquidation_value=gross_liq_val,
+        total_contributed_capital=total_contributed,
+        interim_fy_taxes_paid=interim_taxes_paid,
+        unpaid_tax_liability=unpaid_tax_liability,
+        terminal_exit_tax=terminal_exit_tax,
+        total_lifetime_tax=total_lifetime_tax,
+        net_after_tax_wealth=net_after_tax_wealth,
+    )
+    nav_series = pd.Series(
+        navs,
+        index=pd.DatetimeIndex([pd.Timestamp(d) for d in dates]),
+        name=scenario.name,
+    )
+    res = BacktestResult(
+        scenario=scenario,
+        start_date=dates[0],
+        end_date=dates[-1],
+        history_origins=used_origins,
+        has_proxy_history=has_proxy,
+        proxy_labels=proxy_labels,
+        metrics=metrics,
+        liquidation=liquidation,
+        benchmarks={},
+        daily_nav=nav_series,
+        final_holdings=final_holdings,
+        final_cash_balance=pre_liq_state.cash_balance,
+        overnight_gap_adjustments=overnight_gap_adjustments,
+        harvest_events=harvest_events,
+        trim_events=0,
+    )
+    return res, daily_twr[1:]
+
+
+def run_blind_fixed_split(
+    scenario: BacktestScenario,
+    universe_history: Mapping[str, HistoricalSeries],
+    *,
+    per_sleeve_min_ticket: float = 0.0,
+) -> BacktestResult:
+    """Run pure blind target-weight SIP split ignoring holdings and portfolio drift."""
+    res, _ = _execute_blind_fixed_split(
+        scenario, universe_history, per_sleeve_min_ticket=per_sleeve_min_ticket
+    )
+    return res
 
 
 def _extract_matched_deposits(
@@ -763,10 +1184,10 @@ def _run_window_baselines(
             ),
         ),
         (
-            f"{tag_prefix} Fixed-Split No-Freeze Baseline (band=0.98, No Trim)",
+            f"{tag_prefix} Band=0.98 Label-Only Ablation (0/190 Order Diffs, No Trim)",
             univ_base,
             BacktestScenario(
-                name="Fixed-Split Baseline",
+                name="Band=0.98 Ablation",
                 history_mode=mode,
                 variant="default_liquidcase",
                 start_date=start_date,
@@ -852,6 +1273,27 @@ def _run_window_baselines(
         results_map[label] = res
         rows.append(summarize_result(label, res))
 
+    blind_specs: tuple[tuple[str, bool, float], ...] = (
+        ("Blind Fixed-Split (min=Rs.0, No Harvest)", False, 0.0),
+        ("Blind Fixed-Split (min=Rs.0, +March Harvest)", True, 0.0),
+        ("Blind Fixed-Split (min=Rs.5k/bkt, +March Harvest)", True, 5_000.0),
+    )
+    for b_lbl, b_harv, b_min in blind_specs:
+        r_bl = run_blind_fixed_split(
+            BacktestScenario(
+                name=b_lbl,
+                history_mode=mode,
+                variant="default_liquidcase",
+                start_date=start_date,
+                end_date=end_date,
+                enable_ltcg_trim=False,
+                enable_march_harvest=b_harv,
+            ),
+            universe_history=univ_base,
+            per_sleeve_min_ticket=b_min,
+        )
+        rows.append(summarize_result(f"{tag_prefix} {b_lbl}", r_bl))
+
     base_res = results_map[specs[0][0]]
     s_dt, e_dt = base_res.start_date, base_res.end_date
     for b_sym, b_res in base_res.benchmarks.items():
@@ -924,10 +1366,38 @@ def _run_single_cohort(task: tuple[int, int, date, date]) -> dict[str, Any]:
         universe_history=_W_UNIV_N50,
     )
     b_n50 = r_def.benchmarks["NIFTY50_TRI"]
+    r_bl0 = run_blind_fixed_split(
+        BacktestScenario(
+            name=f"bl0-{horizon_m}-{idx}",
+            history_mode="proxy_extended_2011",
+            variant="default_liquidcase",
+            start_date=s_dt,
+            end_date=e_dt,
+            enable_ltcg_trim=False,
+            enable_march_harvest=False,
+        ),
+        universe_history=_W_UNIV,
+        per_sleeve_min_ticket=0.0,
+    )
+    r_blh = run_blind_fixed_split(
+        BacktestScenario(
+            name=f"blh-{horizon_m}-{idx}",
+            history_mode="proxy_extended_2011",
+            variant="default_liquidcase",
+            start_date=s_dt,
+            end_date=e_dt,
+            enable_ltcg_trim=False,
+            enable_march_harvest=True,
+        ),
+        universe_history=_W_UNIV,
+        per_sleeve_min_ticket=0.0,
+    )
 
     s_def = summarize_result("Default", r_def)
     s_gilt = summarize_result("Gilt10", r_gilt)
     s_7525 = summarize_result("75/25", r_7525)
+    s_bl0 = summarize_result("Blind-0", r_bl0)
+    s_blh = summarize_result("Blind-H", r_blh)
     s_n50 = summarize_result(
         "NIFTY50_TRI", b_n50, start_date=r_def.start_date, end_date=r_def.end_date
     )
@@ -937,6 +1407,8 @@ def _run_single_cohort(task: tuple[int, int, date, date]) -> dict[str, Any]:
         "end_date": r_def.end_date,
         "def": s_def,
         "gilt": s_gilt,
+        "bl0": s_bl0,
+        "blh": s_blh,
         "7525": s_7525,
         "n50": s_n50,
     }
@@ -1041,9 +1513,57 @@ def run_crisis_windows(
             universe_history=univ_2011,
         )
         b_n50 = r_def.benchmarks["NIFTY50_TRI"]
+        r_bl0 = run_blind_fixed_split(
+            BacktestScenario(
+                name=f"Crisis-BL0-{title}",
+                history_mode=mode,
+                variant="default_liquidcase",
+                start_date=s_dt,
+                end_date=e_dt,
+                initial_seed=1_000_000.0,
+                monthly_deposit=20_000.0,
+                enable_ltcg_trim=False,
+                enable_march_harvest=False,
+            ),
+            universe_history=univ_2011,
+            per_sleeve_min_ticket=0.0,
+        )
+        r_blh = run_blind_fixed_split(
+            BacktestScenario(
+                name=f"Crisis-BLH-{title}",
+                history_mode=mode,
+                variant="default_liquidcase",
+                start_date=s_dt,
+                end_date=e_dt,
+                initial_seed=1_000_000.0,
+                monthly_deposit=20_000.0,
+                enable_ltcg_trim=False,
+                enable_march_harvest=True,
+            ),
+            universe_history=univ_2011,
+            per_sleeve_min_ticket=0.0,
+        )
+        r_bl5 = run_blind_fixed_split(
+            BacktestScenario(
+                name=f"Crisis-BL5-{title}",
+                history_mode=mode,
+                variant="default_liquidcase",
+                start_date=s_dt,
+                end_date=e_dt,
+                initial_seed=1_000_000.0,
+                monthly_deposit=20_000.0,
+                enable_ltcg_trim=False,
+                enable_march_harvest=True,
+            ),
+            universe_history=univ_2011,
+            per_sleeve_min_ticket=5_000.0,
+        )
         rows = [
             summarize_result("Default LIQUIDCASE", r_def),
             summarize_result("Gilt Split 10%", r_gilt),
+            summarize_result("Blind Split (Rs.0, No Harv)", r_bl0),
+            summarize_result("Blind Split (Rs.0, +Harv)", r_blh),
+            summarize_result("Blind Split (Rs.5k, +Harv)", r_bl5),
             summarize_result("75% N50_TRI + 25% LIQ", r_7525),
             summarize_result("Old V1 (20%x5)", r_v1),
             summarize_result(
@@ -1330,7 +1850,7 @@ def _extract_exact_twr_by_replay(
                         external_ltcg_used=scenario.external_ltcg_used,
                         min_ticket_value=cfg.min_ticket_value,
                         require_live_quotes=False,
-                        next_trading_date=dates[idx + 2],
+                        next_trading_date=dates[idx + 2] if idx + 2 < n else None,
                         policy=scenario.tax_policy,
                     )
                     sells = tuple(leg for leg in hp.legs if leg.action == "SELL")
@@ -1390,9 +1910,34 @@ def run_test6_monte_carlo(
     sim_dates = [ts.date() for ts in res_def.daily_nav.index]
     deps = _extract_matched_deposits(res_def, univ_2011)
 
+    _, twr_bl0 = _execute_blind_fixed_split(
+        BacktestScenario(
+            name="MC-BL0",
+            history_mode="proxy_extended_2011",
+            variant="default_liquidcase",
+            enable_ltcg_trim=False,
+            enable_march_harvest=False,
+        ),
+        univ_2011,
+        per_sleeve_min_ticket=0.0,
+    )
+    _, twr_blh = _execute_blind_fixed_split(
+        BacktestScenario(
+            name="MC-BLH",
+            history_mode="proxy_extended_2011",
+            variant="default_liquidcase",
+            enable_ltcg_trim=False,
+            enable_march_harvest=True,
+        ),
+        univ_2011,
+        per_sleeve_min_ticket=0.0,
+    )
+
     series_inputs: tuple[tuple[str, npt.NDArray[np.float64]], ...] = (
         ("Default LIQUIDCASE", _extract_exact_twr_by_replay(scen_def, univ_2011)),
         ("Gilt Split 10%", _extract_exact_twr_by_replay(scen_gilt, univ_2011)),
+        ("Blind Split (Rs.0, No Harv)", twr_bl0),
+        ("Blind Split (Rs.0, +Harv)", twr_blh),
         ("75% NIFTY50_TRI + 25% LIQ", _extract_exact_twr_by_replay(scen_7525, univ_n50)),
         (
             "Benchmark: NIFTY50_TRI",
@@ -1522,10 +2067,10 @@ def main() -> None:
         "(including 2020-01-28..2020-08-12 COVID gap) cleanly into LIQUIDCASE proxy."
     )
     raw_def_2011 = summarize_result(
-        "Raw Cache Default LIQUIDCASE (NSE 2020 Outage Present)",
+        "Native HistoricalDataStore Default LIQUIDCASE (135 >10d Gaps Bridged)",
         run_backtest(
             BacktestScenario(
-                name="Raw-Check",
+                name="Native-Store-Check",
                 history_mode="proxy_extended_2011",
                 variant="default_liquidcase",
             ),
@@ -1710,13 +2255,14 @@ def main() -> None:
         (
             "- **History Tag Disclosure:** All pre-listing 2011-2024 comparisons contain backward "
             "return-chained `[PROXY_HISTORY]` data (`SILVERBEES` pre-2022-02-04, `LIQUIDCASE` "
-            "pre-2024-01-17, `GILT5YBEES` pre-2021-04-07). In `LIQUIDCASE`, "
-            f"`{filled_1d_days}` missing `niftyindices.com` `Nifty 1D Rate Index` dates "
-            "(notably NSE's `2020-01-28..2020-08-12` COVID outage where Nifty 50 dropped -37%) "
-            "were bridged by exact endpoint overnight accrual so COVID-19 drawdowns remain intact."
+            "pre-2024-01-17, `GILT5YBEES` pre-2021-04-07). In `LIQUIDCASE`, NSE's "
+            "`Nifty 1D Rate Index` omitted 2020-01-28..2020-08-12 COVID dates: native "
+            "`HistoricalDataStore` bridges `135` `>10d` outage dates automatically and this "
+            f"research harness additionally bridges minor NSE calendar gaps (`{filled_1d_days}` "
+            "dates total) via exact endpoint accrual so all crisis sessions remain aligned."
         ),
         "",
-        "## Data Integrity Audit: Raw NSE Outage vs COVID-Restored Proxy",
+        "## Data Integrity Audit: Native Store (`>10d` Bridge) vs Full Calendar Bridge",
         "",
         *_format_summary_table([raw_def_2011, def_2011]),
         "",
@@ -1813,6 +2359,8 @@ def main() -> None:
         for s_key, s_name in (
             ("def", "Prism-V2 Default LIQUIDCASE"),
             ("gilt", "Prism-V2 Gilt Split 10%"),
+            ("bl0", "Blind Fixed-Split (Rs.0, No Harvest)"),
+            ("blh", "Blind Fixed-Split (Rs.0, +Harvest)"),
             ("7525", "75% NIFTY50_TRI + 25% LIQ"),
             ("n50", "Benchmark: NIFTY50_TRI"),
         ):
@@ -1842,10 +2390,18 @@ def main() -> None:
         wr_75_d = _cohort_win_rate(coh, "def", "7525", "max_dd")
         wr_75_ps = _cohort_win_rate(coh, "def", "7525", "pre_sharpe")
         wr_75_as = _cohort_win_rate(coh, "def", "7525", "after_twr_sharpe")
+        wr_bl0_x = _cohort_win_rate(coh, "def", "bl0", "after_xirr")
+        wr_bl0_d = _cohort_win_rate(coh, "def", "bl0", "max_dd")
+        wr_bl0_ps = _cohort_win_rate(coh, "def", "bl0", "pre_sharpe")
+        wr_bl0_as = _cohort_win_rate(coh, "def", "bl0", "after_twr_sharpe")
+        wr_blh_x = _cohort_win_rate(coh, "def", "blh", "after_xirr")
+        wr_blh_d = _cohort_win_rate(coh, "def", "blh", "max_dd")
+        wr_blh_ps = _cohort_win_rate(coh, "def", "blh", "pre_sharpe")
+        wr_blh_as = _cohort_win_rate(coh, "def", "blh", "after_twr_sharpe")
         md.extend(
             [
                 "",
-                f"**{h_label} Win Rates (`Default LIQUIDCASE` vs Benchmarks):**",
+                f"**{h_label} Win Rates (`Default LIQUIDCASE` vs Benchmarks & Blind Controls):**",
                 (
                     f"- vs `NIFTY50_TRI` - After-Tax XIRR: `{wr_n50_x:.1f}%` | Max DD shallower: "
                     f"`{wr_n50_d:.1f}%` | Pre-Tax Sharpe: `{wr_n50_ps:.1f}%` | "
@@ -1855,6 +2411,17 @@ def main() -> None:
                     f"- vs `75% NIFTY50_TRI + 25% LIQ` - After-Tax XIRR: `{wr_75_x:.1f}%` | "
                     f"Max DD shallower: `{wr_75_d:.1f}%` | Pre-Tax Sharpe: `{wr_75_ps:.1f}%` | "
                     f"After-TWR Sharpe: `{wr_75_as:.1f}%`"
+                ),
+                (
+                    "- vs `Blind Fixed-Split (Rs.0, No Harv)` - "
+                    f"After-Tax XIRR: `{wr_bl0_x:.1f}%` | Max DD shallower: "
+                    f"`{wr_bl0_d:.1f}%` | Pre-Tax Sharpe: `{wr_bl0_ps:.1f}%` | "
+                    f"After-TWR Sharpe: `{wr_bl0_as:.1f}%`"
+                ),
+                (
+                    f"- vs `Blind Fixed-Split (Rs.0, +Harv)` - After-Tax XIRR: `{wr_blh_x:.1f}%` | "
+                    f"Max DD shallower: `{wr_blh_d:.1f}%` | Pre-Tax Sharpe: `{wr_blh_ps:.1f}%` | "
+                    f"After-TWR Sharpe: `{wr_blh_as:.1f}%`"
                 ),
                 "",
             ]
