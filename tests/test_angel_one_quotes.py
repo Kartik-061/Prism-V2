@@ -337,3 +337,77 @@ def test_scrip_master_filters_strictly_nse_and_exact_eq_symbols(tmp_path: Path) 
     assert resolved["LIQUIDCASE-EQ"] == "22473"
     assert resolved["GILT5YBEES-EQ"] == "2937"
     assert (tmp_path / "data" / "cache" / "scrip_master_nse.json").exists()
+
+
+def test_connect_records_redacted_last_connect_error_and_clears_on_success(
+    tmp_path: Path,
+) -> None:
+    _write_creds(tmp_path)
+    totp_val = ""
+    cfg_data = json.loads((tmp_path / "config" / "broker_angel_one.json").read_text())
+    totp_val = str(cfg_data["TOTP_KEY"])
+
+    def raising_factory(api_key: str) -> Any:
+        raise ModuleNotFoundError(
+            f"No module named 'websocket' for api_key={api_key} pin=1234 totp={totp_val}"
+        )
+
+    client_exc = AngelOneQuoteClient(
+        project_root=tmp_path,
+        allow_sibling_config=False,
+        smart_connect_factory=raising_factory,
+        rate_limit_sleep=0.0,
+        auto_connect=True,
+    )
+    assert client_exc.is_connected is False
+    assert client_exc.last_connect_error is not None
+    assert "ModuleNotFoundError" in client_exc.last_connect_error
+    assert "DUMMY_KEY" not in client_exc.last_connect_error
+    assert "1234" not in client_exc.last_connect_error
+    assert totp_val not in client_exc.last_connect_error
+
+    q = client_exc.get_quote("NIFTYBEES")
+    assert q.source == QuoteSource.UNAVAILABLE
+    assert q.warning is not None
+    assert "ModuleNotFoundError" in q.warning
+
+    calls = [0]
+
+    class FlakyStatusSession:
+        def __init__(self, api_key: str) -> None:
+            self.api_key = api_key
+
+        def generateSession(self, clientCode: str, password: str, totp: str) -> dict[str, Any]:
+            calls[0] += 1
+            if calls[0] == 1:
+                return {
+                    "status": False,
+                    "errorcode": "AB1007",
+                    "message": "Invalid credentials for DUMMY_KEY pin=1234",
+                }
+            if calls[0] == 2:
+                return {"status": True, "data": {}}
+            return {"status": True, "data": {"jwtToken": "Bearer OK_JWT"}}
+
+        def getfeedToken(self) -> str:
+            return "FEED_OK"
+
+    client_flaky = AngelOneQuoteClient(
+        project_root=tmp_path,
+        allow_sibling_config=False,
+        smart_connect_factory=FlakyStatusSession,
+        rate_limit_sleep=0.0,
+        auto_connect=True,
+    )
+    assert client_flaky.is_connected is False
+    assert client_flaky.last_connect_error is not None
+    assert "AB1007" in client_flaky.last_connect_error
+    assert "DUMMY_KEY" not in client_flaky.last_connect_error
+    assert "1234" not in client_flaky.last_connect_error
+
+    assert client_flaky.connect() is False
+    assert client_flaky.last_connect_error is not None
+    assert "jwtToken" in client_flaky.last_connect_error
+
+    assert client_flaky.connect() is True
+    assert client_flaky.last_connect_error is None

@@ -18,16 +18,20 @@ from prism_v2.market_data.contracts import (
     INavSource,
 )
 
-MOTILAL_INAV_URL = "https://www.motilaloswalmf.com/mutual-fund/etf-inav"
-NSE_MON100_URL = "https://www.nseindia.com/api/quote-equity?symbol=MON100"
-_NSE_HOME_URL = "https://www.nseindia.com"
+MOTILAL_INAV_URL = "https://www.motilaloswalmf.com/inav"
+NSE_MON100_URL = (
+    "https://www.nseindia.com/api/NextApi/apiClient/GetQuoteApi"
+    "?functionName=getSymbolData&marketType=N&series=EQ&symbol=MON100"
+)
+_NSE_HOME_URL = "https://www.nseindia.com/get-quotes/equity?symbol=MON100"
 
 _BROWSER_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     ),
-    "Accept": "application/json, text/html;q=0.9,*/*;q=0.8",
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
 }
 _VALID_MON100_SYMBOLS = {"MON100", "MON100-EQ"}
 
@@ -105,7 +109,7 @@ def parse_motilal_inav_payload(raw_text: str) -> float | None:
 
 
 def _extract_nse_symbol(payload: Mapping[str, object]) -> str | None:
-    for section_key in ("info", "metadata"):
+    for section_key in ("info", "metaData", "metadata"):
         section = payload.get(section_key)
         if isinstance(section, Mapping):
             sym = section.get("symbol")
@@ -117,8 +121,20 @@ def _extract_nse_symbol(payload: Mapping[str, object]) -> str | None:
     return None
 
 
+def _is_inav_flag_active(section: Mapping[str, object]) -> bool:
+    for flag_key in ("isINav", "isInav"):
+        if flag_key in section:
+            raw_flag = section[flag_key]
+            if isinstance(raw_flag, bool):
+                return raw_flag
+            if isinstance(raw_flag, str):
+                return raw_flag.strip().lower() in {"true", "1", "yes"}
+            return False
+    return True
+
+
 def parse_nse_inav_payload(raw_text: str) -> float | None:
-    """Parse MON100 iNAV from NSE quote-equity JSON payload after verifying symbol."""
+    """Parse MON100 iNAV from NSE NextApi or legacy quote-equity JSON cleanly."""
     try:
         payload = json.loads(raw_text)
     except json.JSONDecodeError:
@@ -126,17 +142,34 @@ def parse_nse_inav_payload(raw_text: str) -> float | None:
     if not isinstance(payload, Mapping):
         return None
 
-    sym = _extract_nse_symbol(payload)
+    target: Mapping[str, object]
+    if "equityResponse" in payload:
+        eq_resp = payload.get("equityResponse")
+        if not isinstance(eq_resp, list) or not eq_resp or not isinstance(eq_resp[0], Mapping):
+            return None
+        target = eq_resp[0]
+    else:
+        target = payload
+
+    sym = _extract_nse_symbol(target)
     if sym not in _VALID_MON100_SYMBOLS:
         return None
 
-    for section_key in ("priceInfo", "metadata"):
-        section = payload.get(section_key)
+    price_info = target.get("priceInfo")
+    if isinstance(price_info, Mapping):
+        if not _is_inav_flag_active(price_info):
+            return None
+        val = _extract_from_mapping(price_info)
+        if val is not None:
+            return val
+
+    for section_key in ("metaData", "metadata"):
+        section = target.get(section_key)
         if isinstance(section, Mapping):
             val = _extract_from_mapping(section)
             if val is not None:
                 return val
-    return _extract_from_mapping(payload)
+    return _extract_from_mapping(target)
 
 
 class Mon100InavClient:
@@ -220,7 +253,7 @@ class Mon100InavClient:
         try:
             nse_text = self._get_text(
                 self.nse_url,
-                referer="https://www.nseindia.com/",
+                referer=_NSE_HOME_URL,
                 warm_nse_cookies=True,
             )
             nse_inav = parse_nse_inav_payload(nse_text)

@@ -6,7 +6,7 @@ import contextlib
 import csv
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import date
 from pathlib import Path
 
@@ -267,6 +267,13 @@ def run_record_fill(
         ) from exc
 
 
+def _safe_connect_diagnostic(q_client: object, secrets: Sequence[str]) -> str | None:
+    raw = getattr(q_client, "last_connect_error", None)
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    return format_safe_error(raw, secrets)
+
+
 def run_status(
     *,
     db_path: Path | str | None,
@@ -319,7 +326,12 @@ def run_status(
             q_client = deps.quote_client_factory(config_path, allow_sibling_config)
             secrets.extend(collect_sensitive_values(deps, q_client))
             quotes = q_client.get_all_quotes(symbols, include_depth=False)
-            banner = format_verification_banner(quotes, symbols, show_inav=False)
+            banner = format_verification_banner(
+                quotes,
+                symbols,
+                show_inav=False,
+                connect_diagnostic=_safe_connect_diagnostic(q_client, secrets),
+            )
             values: dict[str, float] = {}
             all_valued = True
             for sym in symbols:
@@ -424,7 +436,11 @@ def run_ticket(
             manual_override=mon100_inav_override
         )
         banner = format_verification_banner(
-            quotes, all_symbols, mon100_inav=mon100_inav, show_inav=True
+            quotes,
+            all_symbols,
+            mon100_inav=mon100_inav,
+            show_inav=True,
+            connect_diagnostic=_safe_connect_diagnostic(q_client, secrets),
         )
 
         present_canon: set[str] = set()
@@ -565,7 +581,10 @@ def run_harvest_march(
                 secrets.extend(collect_sensitive_values(deps, q_client))
                 quotes = q_client.get_all_quotes(held_eq_symbols, include_depth=False)
                 banner = format_verification_banner(
-                    quotes, held_eq_symbols, show_inav=False
+                    quotes,
+                    held_eq_symbols,
+                    show_inav=False,
+                    connect_diagnostic=_safe_connect_diagnostic(q_client, secrets),
                 )
                 for sym in held_eq_symbols:
                     snap = quotes.get(sym)

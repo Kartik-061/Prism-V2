@@ -142,3 +142,138 @@ def test_fail_closed_unavailable_never_synthesizes_inav() -> None:
     assert snap.timestamp_ist is None
     assert snap.source == INavSource.UNAVAILABLE
     assert snap.error is not None
+
+
+def test_updated_live_inav_urls_and_nse_next_api_schema() -> None:
+    assert MOTILAL_INAV_URL == "https://www.motilaloswalmf.com/inav"
+    assert (
+        NSE_MON100_URL
+        == "https://www.nseindia.com/api/NextApi/apiClient/GetQuoteApi"
+        "?functionName=getSymbolData&marketType=N&series=EQ&symbol=MON100"
+    )
+
+    next_api_valid = json.dumps(
+        {
+            "equityResponse": [
+                {
+                    "metaData": {"symbol": "MON100", "series": "EQ"},
+                    "priceInfo": {
+                        "inav": 254.79,
+                        "isINav": "True",
+                        "nav": 254.4609,
+                        "navDate": "24-Dec-2026",
+                    },
+                }
+            ]
+        }
+    )
+    assert parse_nse_inav_payload(next_api_valid) == pytest.approx(254.79)
+
+    next_api_lowercase_meta = json.dumps(
+        {
+            "equityResponse": [
+                {
+                    "metadata": {"symbol": "MON100-EQ"},
+                    "priceInfo": {"inav": "255.10", "isINav": True},
+                }
+            ]
+        }
+    )
+    assert parse_nse_inav_payload(next_api_lowercase_meta) == pytest.approx(255.10)
+
+    # Reject inactive iNAV flag ("False" / False), stale nav fallback, or wrong symbol
+    next_api_inactive = json.dumps(
+        {
+            "equityResponse": [
+                {
+                    "metaData": {"symbol": "MON100"},
+                    "priceInfo": {"inav": 254.79, "isINav": "False", "nav": 254.4609},
+                }
+            ]
+        }
+    )
+    assert parse_nse_inav_payload(next_api_inactive) is None
+
+    next_api_stale_nav_only = json.dumps(
+        {
+            "equityResponse": [
+                {
+                    "metaData": {"symbol": "MON100"},
+                    "priceInfo": {"isINav": "True", "nav": 254.4609},
+                }
+            ]
+        }
+    )
+    assert parse_nse_inav_payload(next_api_stale_nav_only) is None
+
+    next_api_wrong_sym = json.dumps(
+        {
+            "equityResponse": [
+                {
+                    "metaData": {"symbol": "NIFTYBEES"},
+                    "priceInfo": {"inav": 288.5, "isINav": "True"},
+                }
+            ]
+        }
+    )
+    assert parse_nse_inav_payload(next_api_wrong_sym) is None
+    assert parse_nse_inav_payload(json.dumps({"equityResponse": []})) is None
+
+
+def test_live_nse_next_api_fallback_and_cookie_warmup_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_requests: list[tuple[str, str | None, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        seen_requests.append(
+            (url, request.headers.get("referer"), request.headers.get("accept-language"))
+        )
+        if url == MOTILAL_INAV_URL:
+            return httpx.Response(200, text="<html><body>AEM error shell</body></html>")
+        if url == "https://www.nseindia.com/get-quotes/equity?symbol=MON100":
+            return httpx.Response(200, text="ok")
+        if url == NSE_MON100_URL:
+            return httpx.Response(
+                200,
+                json={
+                    "equityResponse": [
+                        {
+                            "metaData": {"symbol": "MON100"},
+                            "priceInfo": {"inav": 254.79, "isINav": "True", "nav": 254.4609},
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    orig_client_cls = httpx.Client
+
+    def patched_client(
+        timeout: httpx.Timeout | float = 5.0,
+        follow_redirects: bool = False,
+    ) -> httpx.Client:
+        return orig_client_cls(
+            timeout=timeout,
+            follow_redirects=follow_redirects,
+            transport=transport,
+        )
+
+    monkeypatch.setattr(httpx, "Client", patched_client)
+    client = Mon100InavClient()
+    snap = client.fetch_inav()
+
+    assert snap.source == INavSource.NSE_INAV_LIVE
+    assert snap.inav == pytest.approx(254.79)
+    assert (
+        "https://www.nseindia.com/get-quotes/equity?symbol=MON100",
+        None,
+        "en-US,en;q=0.9",
+    ) in seen_requests
+    assert (
+        NSE_MON100_URL,
+        "https://www.nseindia.com/get-quotes/equity?symbol=MON100",
+        "en-US,en;q=0.9",
+    ) in seen_requests

@@ -735,3 +735,62 @@ def test_cli_hardening_status_drift_reminders_csv_redaction_and_bounds(
 
     with pytest.raises(ValueError):
         format_result_json({"bad": float("nan")})
+
+
+def test_handoff_cli_surfaces_redacted_connect_diagnostic_without_secrets(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "diag.db"
+    totp_val = "JBSWY3DPEHPK3PXP"
+
+    class DiagQuoteClient:
+        credentials = type(
+            "FakeCreds",
+            (),
+            {
+                "api_key": "DIAG_SECRET_KEY",
+                "client_code": "DIAG_CLIENT",
+                "pin": "0456",
+                "totp_key": totp_val,
+            },
+        )()
+        last_connect_error = (
+            "SmartAPI auth rejected DIAG_SECRET_KEY pin=0456 Bearer hdr.pay.sig"
+        )
+
+        def get_all_quotes(
+            self,
+            symbols: Sequence[str] | None = None,
+            *,
+            include_depth: bool = True,
+        ) -> dict[str, QuoteSnapshot]:
+            syms = symbols or ("NIFTYBEES.NS",)
+            return {
+                sym: _make_quote(sym, None, source=QuoteSource.UNAVAILABLE, with_depth=False)
+                for sym in syms
+            }
+
+    diag_prov = CliProviders(
+        quote_client_factory=lambda _c, _s: DiagQuoteClient(),
+        inav_client_factory=lambda: _FakeInavClient(
+            INavSnapshot("MON100.NS", None, None, INavSource.UNAVAILABLE, error="offline")
+        ),
+        today_fn=lambda: date(2026, 12, 28),
+    )
+
+    stat_res = run_status(db_path=db_file, providers=diag_prov)
+    assert stat_res.verification_banner is not None
+    assert "DIAGNOSTIC" in stat_res.verification_banner
+    assert "SmartAPI auth rejected" in stat_res.verification_banner
+    for sec in ("DIAG_SECRET_KEY", "0456", "hdr.pay.sig"):
+        assert sec not in stat_res.verification_banner
+
+    with pytest.raises(HandoffError) as exc_tkt:
+        run_ticket(db_path=db_file, providers=diag_prov)
+    assert exc_tkt.value.exit_code == 2
+    assert exc_tkt.value.banner is not None
+    assert "DIAGNOSTIC" in exc_tkt.value.banner
+    assert "SmartAPI auth rejected" in exc_tkt.value.banner
+    for sec in ("DIAG_SECRET_KEY", "0456", "hdr.pay.sig"):
+        assert sec not in exc_tkt.value.banner
+        assert sec not in exc_tkt.value.message

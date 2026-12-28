@@ -430,3 +430,40 @@ def test_floor_guard_json_secrets_prose_softening_and_gitignore() -> None:
     gi_lines = {line.strip() for line in gitignore.read_text(encoding="utf-8").splitlines()}
     for required in ("*angel*.json", "*fyers*.json", "*.pem", "*.key", "*.p12"):
         assert required in gi_lines
+
+
+def test_real_smartconnect_init_offline_neutralizes_app_log_without_ipify(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import requests
+
+    from prism_v2.market_data import angel_one as ao_mod
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        requests,
+        "get",
+        lambda *_args, **_kwargs: type("_StubResp", (), {"text": "127.0.0.1"})(),
+    )
+    saved_modules = {
+        name: mod
+        for name, mod in sys.modules.items()
+        if name == "SmartApi" or name.startswith("SmartApi.")
+    }
+    try:
+        session = ao_mod._create_smart_connect("REAL_SMARTAPI_SECRET_KEY")
+        import logzero
+
+        logzero.logger.error("Should not reach app.log api_key=REAL_SMARTAPI_SECRET_KEY")
+        logs_root = tmp_path / "logs"
+        if logs_root.exists():
+            for log_file in logs_root.rglob("*.log"):
+                content = log_file.read_text(encoding="utf-8")
+                assert content == ""
+                assert "REAL_SMARTAPI_SECRET_KEY" not in content
+        assert session is not None
+    finally:
+        for name in [n for n in sys.modules if n == "SmartApi" or n.startswith("SmartApi.")]:
+            sys.modules.pop(name, None)
+        sys.modules.update(saved_modules)

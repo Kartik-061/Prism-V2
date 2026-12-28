@@ -8,6 +8,7 @@ import contextlib
 import json
 import logging
 import math
+import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -57,6 +58,31 @@ _BROKER_LOGGERS = (
     "logzero_default",
 )
 _LOGGER_PREFIXES = ("SmartApi", "smartConnect", "urllib3", "requests", "logzero")
+_ERR_JWT_RE = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+(?![A-Za-z0-9_-])"
+)
+_ERR_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9+/=._-]+")
+_ERR_KV_RE = re.compile(
+    r"""(?i)(\b(?:api_key|apikey|password|pin|totp|totp_key|totp_secret|jwtToken|refreshToken|feedToken|client_code|clientcode|X-PrivateKey|Authorization)\b\s*[:=]\s*)(["']?)([^\s,;'"}\]]+)\2"""
+)
+
+
+def _sanitize_broker_error(
+    raw_msg: str, creds: BrokerCredentials | None = None
+) -> str:
+    """Redact credentials, JWTs, Bearer tokens, and keys from Angel One diagnostics."""
+    cleaned = _ERR_JWT_RE.sub("[REDACTED]", raw_msg)
+    cleaned = _ERR_BEARER_RE.sub("Bearer [REDACTED]", cleaned)
+    cleaned = _ERR_KV_RE.sub(r"\1\2[REDACTED]\2", cleaned)
+    if creds is not None:
+        for secret in sorted(
+            {creds.api_key, creds.client_code, creds.pin, creds.totp_key},
+            key=len,
+            reverse=True,
+        ):
+            if len(secret) >= 2:
+                cleaned = cleaned.replace(secret, "[REDACTED]")
+    return " ".join(cleaned.split())[:220]
 
 
 class SmartApiSession(Protocol):
@@ -313,6 +339,7 @@ class AngelOneQuoteClient:
         self.is_connected: bool = False
         self.auth_token: str | None = None
         self.feed_token: str | None = None
+        self.last_connect_error: str | None = None
 
         self.credentials = self._discover_credentials()
         if auto_connect and self.credentials is not None:
@@ -375,8 +402,10 @@ class AngelOneQuoteClient:
 
     def connect(self) -> bool:
         """Authenticate a single read-only SmartConnect session via RFC 6238 TOTP."""
+        self.last_connect_error = None
         self._clear_session_state()
         if self.credentials is None:
+            self.last_connect_error = "Angel One credentials not configured"
             return False
 
         suppress_broker_loggers()
@@ -385,21 +414,44 @@ class AngelOneQuoteClient:
             suppress_broker_loggers()
             totp = pyotp.TOTP(self.credentials.totp_key).now()
             self.pace_request()
-            resp = session.generateSession(
+            resp_obj: object = session.generateSession(
                 clientCode=self.credentials.client_code,
                 password=self.credentials.pin,
                 totp=totp,
             )
-            data = resp.get("data") if isinstance(resp, dict) else None
-            if isinstance(resp, dict) and resp.get("status") is True and isinstance(data, dict):
-                jwt_token = str(data.get("jwtToken") or "").strip()
-                if jwt_token:
-                    self.smart_api = session
-                    self.auth_token = jwt_token
-                    self.feed_token = session.getfeedToken()
-                    self.is_connected = True
-                    return True
-        except Exception:
+            if isinstance(resp_obj, dict):
+                data = resp_obj.get("data")
+                if resp_obj.get("status") is True and isinstance(data, dict):
+                    jwt_token = str(data.get("jwtToken") or "").strip()
+                    if jwt_token:
+                        self.smart_api = session
+                        self.auth_token = jwt_token
+                        self.feed_token = session.getfeedToken()
+                        self.is_connected = True
+                        self.last_connect_error = None
+                        return True
+                    self.last_connect_error = (
+                        "Angel One generateSession returned empty jwtToken"
+                    )
+                else:
+                    err_code = str(resp_obj.get("errorcode") or "").strip()
+                    err_msg = str(resp_obj.get("message") or "").strip()
+                    summary = (
+                        f"{err_code}: {err_msg}"
+                        if err_code and err_msg
+                        else err_code or err_msg or "status=False"
+                    )
+                    self.last_connect_error = _sanitize_broker_error(
+                        f"generateSession failed ({summary})", self.credentials
+                    )
+            else:
+                self.last_connect_error = (
+                    "Angel One generateSession returned non-dict response"
+                )
+        except Exception as exc:
+            self.last_connect_error = _sanitize_broker_error(
+                f"{type(exc).__name__}: {exc}", self.credentials
+            )
             self._clear_session_state()
             return False
 
@@ -601,6 +653,9 @@ class AngelOneQuoteClient:
                     ts_ist = datetime(
                         last_ts.year, last_ts.month, last_ts.day, 15, 30, tzinfo=IST
                     )
+                    diag_suffix = (
+                        f" ({self.last_connect_error})" if self.last_connect_error else ""
+                    )
                     return QuoteSnapshot(
                         symbol=spec.symbol,
                         trading_symbol=spec.trading_symbol,
@@ -609,11 +664,16 @@ class AngelOneQuoteClient:
                         timestamp_ist=ts_ist,
                         source=QuoteSource.LOCAL_FALLBACK_STALE,
                         depth=None,
-                        warning=f"Using cached EOD close from {filename}",
+                        warning=f"Using cached EOD close from {filename}{diag_suffix}",
                     )
             except Exception:
                 continue
 
+        unavail_warn = (
+            f"Live quote unavailable and local cache empty ({self.last_connect_error})"
+            if self.last_connect_error
+            else "Live quote unavailable and local cache empty"
+        )
         return QuoteSnapshot(
             symbol=spec.symbol,
             trading_symbol=spec.trading_symbol,
@@ -622,7 +682,7 @@ class AngelOneQuoteClient:
             timestamp_ist=now_ist,
             source=QuoteSource.UNAVAILABLE,
             depth=None,
-            warning="Live quote unavailable and local cache empty",
+            warning=unavail_warn,
         )
 
     def get_all_quotes(

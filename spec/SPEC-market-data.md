@@ -17,7 +17,7 @@ This module explicitly eliminates four Prism-V1 defects:
 
 - **Language:** Python 3.13+ (`3.13.4` verified)
 - **Dependency / Env Manager:** `uv` (`pyproject.toml` + isolated `.venv`)
-- **Runtime Dependencies:** `smartapi-python>=1.5.5`, `pyotp>=2.10.0`, `logzero>=1.7.0`, `requests>=2.31.0`, `httpx>=0.28.1`, `pandas>=2.3.2`, `numpy>=2.2.6`, `yfinance>=1.7.0`, `python-dateutil>=2.9.0`
+- **Runtime Dependencies:** `smartapi-python>=1.5.5`, `websocket-client>=1.8.0`, `pyotp>=2.10.0`, `logzero>=1.7.0`, `requests>=2.31.0`, `httpx>=0.28.1`, `pandas>=2.3.2`, `numpy>=2.2.6`, `yfinance>=1.7.0`, `python-dateutil>=2.9.0`
 - **Quality & Test Tooling:** `pytest>=9.2.0`, `pytest-cov`, `ruff`, `mypy`, `types-requests`, `pandas-stubs`
 
 ## Commands
@@ -133,9 +133,10 @@ class HistoryOrigin(StrEnum):
   - **Pre-Import Log Suppression (Lazy Import):** `SmartConnect` MUST be lazy-imported inside a dedicated session-builder helper *only after* disabling `logzero.logger` (`handlers.clear()`, `disabled = True`, `setLevel(logging.CRITICAL + 50)`) and setting `logging.CRITICAL` on `SmartApi`, `SmartApi.smartConnect`, `smartConnect`, and `urllib3`. This keeps Ruff `E402` clean without `# noqa`, ensures offline `pytest` imports never trigger `api.ipify.org`, and prevents `SmartConnect._request()` from logging `self.requestHeaders()` + login PIN/TOTP payloads.
   - **Rate Pacing & Read-Only Calls:** `time.monotonic()` pacing `>= 0.35s` between HTTP/SmartAPI calls. Uses `getMarketData("FULL", {"NSE": tokens})` to capture LTP + 5-level bid/ask depth in one batched call, falling back per missing/unfetched symbol to `ltpData` across `[token, *alt_tokens]`, and finally to `LOCAL_FALLBACK_STALE` (from cached local EOD closes) or `UNAVAILABLE` (including Day-1 empty `data/cache/` without raising `FileNotFoundError`).
   - **ScripMaster Exact Filtering:** When parsing `OpenAPIScripMaster.json`, filter strictly on `exch_seg == "NSE"` and exact `-EQ` trading symbols (`LIQUIDCASE-EQ`, `GILT5YBEES-EQ`, `MON100-EQ`, `SILVERBEES-EQ`, etc.).
-  - **Single-Session Discipline:** Never spawns background refresh loops or concurrent sessions (Angel One 1-static-IP-per-App constraint).
+  - **Single-Session & Redacted Connect Diagnostics:** Never spawns background refresh loops or concurrent sessions (Angel One 1-static-IP-per-App constraint). On `connect()` failure (exception, `status: False`, or missing `jwtToken`), clears session/tokens and stores a sanitized `last_connect_error` (zero credentials/headers/tokens) cleared to `None` on successful connect and surfaced safely by `handoff-cli` when quotes degrade.
 - **MON100 iNAV Client (`Mon100InavClient`):**
-  - Attempts live iNAV retrieval from Motilal Oswal's published ETF iNAV endpoint/feed (and/or NSE quote API with explicit browser headers + timeout `<= 5s`).
+  - Attempts live iNAV retrieval from Motilal Oswal's published ETF iNAV page (`https://www.motilaloswalmf.com/inav`) and NSE `NextApi` quote endpoint (`https://www.nseindia.com/api/NextApi/apiClient/GetQuoteApi?functionName=getSymbolData&marketType=N&series=EQ&symbol=MON100`, warmed via `https://www.nseindia.com/get-quotes/equity?symbol=MON100` with explicit `Referer` and `Accept-Language` headers + timeout `<= 5s`).
+  - Supports `equityResponse[0]` (`metaData` / `metadata`) and legacy `quote-equity` schemas, enforces `priceInfo.isINav` truthy when present (failing closed on `"False"`), and never falls back to stale T-1 `nav`.
   - Accepts optional `manual_override: float | None` (`manual_override > 0` returns `INavSource.MANUAL_OVERRIDE`).
   - Never returns synthetic approximations; failures return `INavSnapshot(..., inav=None, source=INavSource.UNAVAILABLE, error=...)`.
 - **Historical & TRI Pipeline (`HistoricalDataStore`):**

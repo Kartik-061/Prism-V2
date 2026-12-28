@@ -26,6 +26,7 @@ def format_verification_banner(
     *,
     mon100_inav: INavSnapshot | None = None,
     show_inav: bool = False,
+    connect_diagnostic: str | None = None,
 ) -> str:
     """Render mandatory per-symbol QuoteSnapshot.source, depth, and MON100 iNAV banner."""
     lines: list[str] = [
@@ -88,6 +89,8 @@ def format_verification_banner(
         lines.append("  [VERIFIED LIVE: ALL SYMBOLS ANGEL_ONE_LIVE]")
     else:
         lines.append("  [BLOCKED: UNVERIFIED / STALE QUOTES DETECTED]")
+        if connect_diagnostic:
+            lines.append(f"  [DIAGNOSTIC] {connect_diagnostic}")
     lines.append("=" * 92)
     return "\n".join(lines)
 
