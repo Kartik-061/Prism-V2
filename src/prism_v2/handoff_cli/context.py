@@ -248,6 +248,31 @@ class HarvestResult:
             object.__setattr__(self, "quotes", MappingProxyType(dict(self.quotes)))
 
 
+_SECRET_FILE_KEY_NAMES = frozenset(
+    {
+        "api_key",
+        "apikey",
+        "angel_api_key",
+        "client_code",
+        "clientcode",
+        "angel_client_code",
+        "pin",
+        "angel_pin",
+        "password",
+        "totp_key",
+        "totp_secret",
+        "totp",
+        "angel_totp_key",
+        "refreshtoken",
+        "refresh_token",
+        "feedtoken",
+        "feed_token",
+        "jwttoken",
+        "jwt_token",
+    }
+)
+
+
 def extract_config_file_secrets(
     config_path: Path | None,
     allow_sibling_config: bool,
@@ -273,6 +298,8 @@ def extract_config_file_secrets(
                     parent / "Prism-Terminal" / "config" / "broker_angel_one.json",
                     parent / "Sector-Terminal" / "config" / "angel_one_config.json",
                     parent / "Sector-Terminal" / "config" / "broker_angel_one.json",
+                    parent / "Omni-Terminal" / "config" / "angel_one_config.json",
+                    parent / "Omni-Terminal" / "config" / "broker_angel_one.json",
                 ]
             )
 
@@ -285,9 +312,15 @@ def extract_config_file_secrets(
         except (OSError, json.JSONDecodeError):
             continue
         if isinstance(raw, Mapping):
-            for v in raw.values():
-                if isinstance(v, str) and len(v.strip()) >= 2:
-                    collected.append(v.strip())
+            for k, v in raw.items():
+                if str(k).strip().lower() not in _SECRET_FILE_KEY_NAMES:
+                    continue
+                if isinstance(v, bool):
+                    continue
+                if isinstance(v, (str, int)):
+                    clean = str(v).strip()
+                    if len(clean) >= 2:
+                        collected.append(clean)
     return tuple(dict.fromkeys(collected))
 
 

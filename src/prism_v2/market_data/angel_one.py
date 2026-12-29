@@ -62,27 +62,81 @@ _ERR_JWT_RE = re.compile(
     r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+(?![A-Za-z0-9_-])"
 )
 _ERR_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9+/=._-]+")
-_ERR_KV_RE = re.compile(
-    r"""(?i)(\b(?:api_key|apikey|password|pin|totp|totp_key|totp_secret|jwtToken|refreshToken|feedToken|client_code|clientcode|X-PrivateKey|Authorization)\b\s*[:=]\s*)(["']?)([^\s,;'"}\]]+)\2"""
+_ERR_KEY_NAMES = (
+    r"api_key|apikey|ANGEL_API_KEY|ANGEL_TOTP_KEY|ANGEL_PIN|ANGEL_CLIENT_CODE|"
+    r"password|pin|totp|totp_key|totp_secret|jwtToken|refreshToken|"
+    r"feedToken|client_code|clientcode|X-PrivateKey|Authorization"
+)
+_ERR_KV_QUOTED_RE = re.compile(
+    rf"""(?i)(["']?(?:{_ERR_KEY_NAMES})["']?\s*[:=]\s*)(["'])([^"']+)\2"""
+)
+_ERR_KV_BARE_RE = re.compile(
+    rf"""(?i)(["']?(?:{_ERR_KEY_NAMES})["']?\s*[:=]\s*)([^\s,;'"}}]+)"""
 )
 
 
+def _truncate_safe(text: str, limit: int = 220) -> str:
+    compact = " ".join(text.split())
+    if len(compact) <= limit:
+        return compact
+    cutoff = compact.rfind(" ", 0, limit - 3)
+    if cutoff <= 0:
+        cutoff = limit - 3
+    open_bracket = compact.rfind("[", 0, cutoff)
+    if open_bracket != -1 and "]" not in compact[open_bracket:cutoff]:
+        cutoff = open_bracket
+    return f"{compact[:cutoff].rstrip()}..."
+
+
 def _sanitize_broker_error(
-    raw_msg: str, creds: BrokerCredentials | None = None
+    raw_msg: str,
+    creds: BrokerCredentials | None = None,
+    *,
+    extra_secrets: Sequence[str] = (),
 ) -> str:
-    """Redact credentials, JWTs, Bearer tokens, and keys from Angel One diagnostics."""
+    """Redact credentials, JWTs, Bearer tokens, and keys cleanly without mid-token splits."""
     cleaned = _ERR_JWT_RE.sub("[REDACTED]", raw_msg)
     cleaned = _ERR_BEARER_RE.sub("Bearer [REDACTED]", cleaned)
-    cleaned = _ERR_KV_RE.sub(r"\1\2[REDACTED]\2", cleaned)
+    cleaned = _ERR_KV_QUOTED_RE.sub(r"\1\2[REDACTED]\2", cleaned)
+    cleaned = _ERR_KV_BARE_RE.sub(r"\1[REDACTED]", cleaned)
+
+    secrets_pool: list[str] = []
     if creds is not None:
-        for secret in sorted(
-            {creds.api_key, creds.client_code, creds.pin, creds.totp_key},
-            key=len,
-            reverse=True,
-        ):
-            if len(secret) >= 2:
-                cleaned = cleaned.replace(secret, "[REDACTED]")
-    return " ".join(cleaned.split())[:220]
+        secrets_pool.extend([creds.api_key, creds.client_code, creds.pin, creds.totp_key])
+    for val in extra_secrets:
+        if val:
+            secrets_pool.append(val)
+            if val.lower().startswith("bearer "):
+                bare = val.split(None, 1)[1].strip()
+                if bare:
+                    secrets_pool.append(bare)
+
+    for secret in sorted(set(secrets_pool), key=len, reverse=True):
+        if len(secret) >= 2:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    return _truncate_safe(cleaned)
+
+
+def _format_smartapi_error(
+    prefix: str,
+    resp_obj: object,
+    creds: BrokerCredentials | None,
+    *,
+    extra_secrets: Sequence[str] = (),
+) -> str:
+    """Build sanitized diagnostic message for a failed or malformed SmartAPI response."""
+    if not isinstance(resp_obj, dict):
+        return f"{prefix} returned non-dict response"
+    err_code = str(resp_obj.get("errorcode") or "").strip()
+    err_msg = str(resp_obj.get("message") or "").strip()
+    summary = (
+        f"{err_code}: {err_msg}"
+        if err_code and err_msg
+        else err_code or err_msg or "status=False"
+    )
+    return _sanitize_broker_error(
+        f"{prefix} failed ({summary})", creds, extra_secrets=extra_secrets
+    )
 
 
 class SmartApiSession(Protocol):
@@ -340,10 +394,14 @@ class AngelOneQuoteClient:
         self.auth_token: str | None = None
         self.feed_token: str | None = None
         self.last_connect_error: str | None = None
+        self.last_quote_error: str | None = None
 
         self.credentials = self._discover_credentials()
-        if auto_connect and self.credentials is not None:
-            self.connect()
+        if auto_connect:
+            if self.credentials is not None:
+                self.connect()
+            else:
+                self.last_connect_error = "Angel One credentials not configured"
 
     def _discover_credentials(self) -> BrokerCredentials | None:
         if self.config_path is not None:
@@ -400,9 +458,13 @@ class AngelOneQuoteClient:
         self.auth_token = None
         self.feed_token = None
 
+    def _active_session_secrets(self) -> tuple[str, ...]:
+        return tuple(tok for tok in (self.auth_token, self.feed_token) if tok)
+
     def connect(self) -> bool:
         """Authenticate a single read-only SmartConnect session via RFC 6238 TOTP."""
         self.last_connect_error = None
+        self.last_quote_error = None
         self._clear_session_state()
         if self.credentials is None:
             self.last_connect_error = "Angel One credentials not configured"
@@ -434,19 +496,12 @@ class AngelOneQuoteClient:
                         "Angel One generateSession returned empty jwtToken"
                     )
                 else:
-                    err_code = str(resp_obj.get("errorcode") or "").strip()
-                    err_msg = str(resp_obj.get("message") or "").strip()
-                    summary = (
-                        f"{err_code}: {err_msg}"
-                        if err_code and err_msg
-                        else err_code or err_msg or "status=False"
-                    )
-                    self.last_connect_error = _sanitize_broker_error(
-                        f"generateSession failed ({summary})", self.credentials
+                    self.last_connect_error = _format_smartapi_error(
+                        "generateSession", resp_obj, self.credentials
                     )
             else:
-                self.last_connect_error = (
-                    "Angel One generateSession returned non-dict response"
+                self.last_connect_error = _format_smartapi_error(
+                    "Angel One generateSession", resp_obj, self.credentials
                 )
         except Exception as exc:
             self.last_connect_error = _sanitize_broker_error(
@@ -517,33 +572,49 @@ class AngelOneQuoteClient:
         token_by_symbol: Mapping[str, str],
         *,
         include_depth: bool,
-    ) -> dict[str, QuoteSnapshot]:
+    ) -> tuple[dict[str, QuoteSnapshot], str | None]:
         if not (self.is_connected and self.smart_api):
-            return {}
+            return {}, None
 
         tokens = [token_by_symbol[s.symbol] for s in specs if token_by_symbol.get(s.symbol)]
         if not tokens:
-            return {}
+            return {}, None
 
         mode = "FULL" if include_depth else "LTP"
         by_trading_sym = {s.trading_symbol.upper(): s for s in specs}
         by_token = {token_by_symbol[s.symbol]: s for s in specs if token_by_symbol.get(s.symbol)}
         results: dict[str, QuoteSnapshot] = {}
+        batch_errors: list[str] = []
+        extra = self._active_session_secrets()
 
         for start in range(0, len(tokens), 50):
             chunk = tokens[start : start + 50]
             try:
                 self.pace_request()
-                resp = self.smart_api.getMarketData(mode, {"NSE": chunk})
-            except Exception:
+                resp_obj: object = self.smart_api.getMarketData(mode, {"NSE": chunk})
+            except Exception as exc:
+                batch_errors.append(
+                    _sanitize_broker_error(
+                        f"getMarketData {type(exc).__name__}: {exc}",
+                        self.credentials,
+                        extra_secrets=extra,
+                    )
+                )
                 continue
-            if not isinstance(resp, dict) or resp.get("status") is not True:
+            if not isinstance(resp_obj, dict) or resp_obj.get("status") is not True:
+                batch_errors.append(
+                    _format_smartapi_error(
+                        "getMarketData", resp_obj, self.credentials, extra_secrets=extra
+                    )
+                )
                 continue
-            data = resp.get("data")
+            data = resp_obj.get("data")
             if not isinstance(data, dict):
+                batch_errors.append("getMarketData returned non-dict data payload")
                 continue
             fetched = data.get("fetched")
             if not isinstance(fetched, list):
+                batch_errors.append("getMarketData missing fetched list")
                 continue
 
             now_ist = datetime.now(IST)
@@ -575,13 +646,16 @@ class AngelOneQuoteClient:
                     source=QuoteSource.ANGEL_ONE_LIVE,
                     depth=depth,
                 )
-        return results
+        batch_diag = (
+            _truncate_safe("; ".join(dict.fromkeys(batch_errors))) if batch_errors else None
+        )
+        return results, batch_diag
 
     def _fetch_ltp_with_alt_tokens(
         self, spec: InstrumentSpec, primary_token: str
-    ) -> QuoteSnapshot | None:
+    ) -> tuple[QuoteSnapshot | None, str | None]:
         if not (self.is_connected and self.smart_api):
-            return None
+            return None, None
 
         candidates: list[str] = []
         for tok in (primary_token, spec.token, *spec.alt_tokens):
@@ -589,39 +663,68 @@ class AngelOneQuoteClient:
             if clean and clean not in candidates:
                 candidates.append(clean)
 
+        sym_errors: list[str] = []
+        extra = self._active_session_secrets()
         for tok in candidates:
             try:
                 self.pace_request()
-                resp = self.smart_api.ltpData(spec.exchange, spec.trading_symbol, tok)
-            except Exception:
+                resp_obj: object = self.smart_api.ltpData(
+                    spec.exchange, spec.trading_symbol, tok
+                )
+            except Exception as exc:
+                sym_errors.append(
+                    _sanitize_broker_error(
+                        f"ltpData {type(exc).__name__}: {exc}",
+                        self.credentials,
+                        extra_secrets=extra,
+                    )
+                )
                 continue
-            if not isinstance(resp, dict) or resp.get("status") is not True:
+            if not isinstance(resp_obj, dict) or resp_obj.get("status") is not True:
+                sym_errors.append(
+                    _format_smartapi_error(
+                        "ltpData", resp_obj, self.credentials, extra_secrets=extra
+                    )
+                )
                 continue
-            data = resp.get("data")
+            data = resp_obj.get("data")
             if not isinstance(data, Mapping):
+                sym_errors.append(f"ltpData({tok}) returned invalid data")
                 continue
             ltp = _parse_positive_float(data.get("ltp"))
             if ltp is None:
+                sym_errors.append(f"ltpData({tok}) returned invalid ltp")
                 continue
             warning = (
                 "Resolved via ltpData fallback (depth=None)"
                 if tok == primary_token
                 else f"Resolved via ltpData alt_token {tok} (depth=None)"
             )
-            return QuoteSnapshot(
-                symbol=spec.symbol,
-                trading_symbol=spec.trading_symbol,
-                token=tok,
-                ltp=ltp,
-                timestamp_ist=datetime.now(IST),
-                source=QuoteSource.ANGEL_ONE_LIVE,
-                depth=None,
-                warning=warning,
+            return (
+                QuoteSnapshot(
+                    symbol=spec.symbol,
+                    trading_symbol=spec.trading_symbol,
+                    token=tok,
+                    ltp=ltp,
+                    timestamp_ist=datetime.now(IST),
+                    source=QuoteSource.ANGEL_ONE_LIVE,
+                    depth=None,
+                    warning=warning,
+                ),
+                None,
             )
-        return None
+        sym_diag = _truncate_safe("; ".join(dict.fromkeys(sym_errors))) if sym_errors else None
+        return None, sym_diag
 
-    def _local_fallback_quote(self, spec: InstrumentSpec, primary_token: str) -> QuoteSnapshot:
+    def _local_fallback_quote(
+        self,
+        spec: InstrumentSpec,
+        primary_token: str,
+        *,
+        error_detail: str | None = None,
+    ) -> QuoteSnapshot:
         now_ist = datetime.now(IST)
+        diag_reason = self.last_connect_error or error_detail or self.last_quote_error
         for filename in ("latest_closes.csv", "etf_daily_closes.csv"):
             csv_path = self.cache_dir / filename
             if not csv_path.exists():
@@ -653,9 +756,7 @@ class AngelOneQuoteClient:
                     ts_ist = datetime(
                         last_ts.year, last_ts.month, last_ts.day, 15, 30, tzinfo=IST
                     )
-                    diag_suffix = (
-                        f" ({self.last_connect_error})" if self.last_connect_error else ""
-                    )
+                    diag_suffix = f" ({diag_reason})" if diag_reason else ""
                     return QuoteSnapshot(
                         symbol=spec.symbol,
                         trading_symbol=spec.trading_symbol,
@@ -670,8 +771,8 @@ class AngelOneQuoteClient:
                 continue
 
         unavail_warn = (
-            f"Live quote unavailable and local cache empty ({self.last_connect_error})"
-            if self.last_connect_error
+            f"Live quote unavailable and local cache empty ({diag_reason})"
+            if diag_reason
             else "Live quote unavailable and local cache empty"
         )
         return QuoteSnapshot(
@@ -692,6 +793,7 @@ class AngelOneQuoteClient:
         include_depth: bool = True,
     ) -> dict[str, QuoteSnapshot]:
         """Fetch per-symbol verified quotes using batched FULL depth + ltpData fallback."""
+        self.last_quote_error = None
         specs = (
             list(get_active_instruments())
             if symbols is None
@@ -702,15 +804,32 @@ class AngelOneQuoteClient:
             spec.symbol: self._resolve_primary_token(spec, cached_tokens) for spec in specs
         }
 
-        quotes = self._fetch_batch_market_data(specs, token_by_symbol, include_depth=include_depth)
+        quotes, batch_diag = self._fetch_batch_market_data(
+            specs, token_by_symbol, include_depth=include_depth
+        )
+        degraded_errors: list[str] = []
         for spec in specs:
             if spec.symbol in quotes:
                 continue
-            ltp_snap = self._fetch_ltp_with_alt_tokens(spec, token_by_symbol[spec.symbol])
+            ltp_snap, sym_diag = self._fetch_ltp_with_alt_tokens(
+                spec, token_by_symbol[spec.symbol]
+            )
             if ltp_snap is not None:
                 quotes[spec.symbol] = ltp_snap
                 continue
-            quotes[spec.symbol] = self._local_fallback_quote(spec, token_by_symbol[spec.symbol])
+            combined_sym = "; ".join(
+                part for part in dict.fromkeys((batch_diag, sym_diag)) if part
+            )
+            effective_err = _truncate_safe(combined_sym) if combined_sym else None
+            if effective_err:
+                degraded_errors.append(effective_err)
+            quotes[spec.symbol] = self._local_fallback_quote(
+                spec, token_by_symbol[spec.symbol], error_detail=effective_err
+            )
+        if degraded_errors:
+            self.last_quote_error = _truncate_safe("; ".join(dict.fromkeys(degraded_errors)))
+        else:
+            self.last_quote_error = None
         return quotes
 
     def get_quote(self, symbol: str, *, include_depth: bool = True) -> QuoteSnapshot:

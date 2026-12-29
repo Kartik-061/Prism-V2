@@ -6,7 +6,7 @@ import json
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Literal, cast
 
@@ -38,6 +38,7 @@ SPLIT_JUMP_THRESHOLD = 0.80
 
 LIQUIDCASE_ANNUAL_TER = 0.0025
 GILT5Y_ANNUAL_TER = 0.0010
+MARKET_CLOSE_CACHE_CUTOFF_IST = time(15, 35)
 
 _INDEX_NAME_PATTERN = re.compile(r"^[A-Za-z0-9 &._-]+$")
 _DEBT_HIST_INDEX_NAMES = frozenset(
@@ -152,7 +153,12 @@ def validate_split_continuity(bars: pd.DataFrame, symbol: str) -> None:
         raise HistoricalFetchError(
             f"Suspected unadjusted split discontinuity for {symbol} on {first_dt} "
             f"(overnight return {first_ret:.2%})",
-            details={"symbol": symbol, "date": first_dt, "return": first_ret},
+            details={
+                "symbol": symbol,
+                "date": first_dt,
+                "return": first_ret,
+                "reason": "split_discontinuity",
+            },
         )
 
 
@@ -665,6 +671,7 @@ class HistoricalDataStore:
         http_client: httpx.Client | None = None,
         index_csv_overrides: Mapping[str, Path] | None = None,
         rbi_rate_csv: Path | None = None,
+        now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self.cache_dir = (
             Path(__file__).resolve().parents[3] / "data" / "cache"
@@ -675,6 +682,40 @@ class HistoricalDataStore:
         self._http_client = http_client
         self._index_csv_overrides = dict(index_csv_overrides or {})
         self._rbi_rate_csv = rbi_rate_csv
+        self._now_fn = now_fn or (lambda: datetime.now(IST))
+
+    def _market_clock_state(self) -> tuple[date, date, bool]:
+        """Return (today_ist, cutoff_closed_date, is_active_intraday_session)."""
+        now_raw = self._now_fn()
+        now_ist = (
+            now_raw.astimezone(IST)
+            if now_raw.tzinfo is not None
+            else now_raw.replace(tzinfo=IST)
+        )
+        today_ist = now_ist.date()
+        is_intraday = now_ist.weekday() < 5 and now_ist.time() < MARKET_CLOSE_CACHE_CUTOFF_IST
+        cutoff_closed_date = (today_ist - timedelta(days=1)) if is_intraday else today_ist
+        return today_ist, cutoff_closed_date, is_intraday
+
+    def _slice_and_check_cacheable(
+        self,
+        bars: pd.DataFrame,
+        *,
+        start_date: date,
+        end_date: date,
+        symbol: str,
+    ) -> tuple[pd.DataFrame, bool]:
+        """Cap bars to completed closes and disallow persisting open/future end_date caches."""
+        _, cutoff_closed_date, _ = self._market_clock_state()
+        max_valid_date = min(end_date, cutoff_closed_date)
+        sliced = _slice_date_range(bars, start_date, max_valid_date)
+        if sliced.empty:
+            raise HistoricalFetchError(
+                f"No closed observations for {symbol} inside {start_date}..{max_valid_date}",
+                details={"symbol": symbol, "reason": "empty_range"},
+            )
+        cacheable = end_date <= cutoff_closed_date
+        return sliced, cacheable
 
     def _read_cached_bars(self, cache_path: Path) -> pd.DataFrame | None:
         if not cache_path.exists():
@@ -703,7 +744,10 @@ class HistoricalDataStore:
         cache_path = self.cache_dir / _cache_filename("idx", index_name, start_date, end_date)
         cached = self._read_cached_bars(cache_path)
         if cached is not None:
-            return cached
+            sliced_cached, _ = self._slice_and_check_cacheable(
+                cached, start_date=start_date, end_date=end_date, symbol=index_name
+            )
+            return sliced_cached
 
         series = fetch_nifty_index_series(
             index_name,
@@ -711,47 +755,63 @@ class HistoricalDataStore:
             end_date=end_date,
             http_client=self._http_client,
         )
-        self._write_cached_bars(cache_path, series.bars)
-        return series.bars
+        sliced, cacheable = self._slice_and_check_cacheable(
+            series.bars, start_date=start_date, end_date=end_date, symbol=index_name
+        )
+        if cacheable:
+            self._write_cached_bars(cache_path, sliced)
+        return sliced
 
     def _load_live_etf(self, symbol: str, start_date: date, end_date: date) -> pd.DataFrame:
         cache_path = self.cache_dir / _cache_filename("etf", symbol, start_date, end_date)
         cached = self._read_cached_bars(cache_path)
         if cached is not None:
-            validate_split_continuity(cached, symbol)
-            return cached
+            filtered_cached, _ = self._slice_and_check_cacheable(
+                cached, start_date=start_date, end_date=end_date, symbol=symbol
+            )
+            validate_split_continuity(filtered_cached, symbol)
+            return filtered_cached
 
         raw = self._yf_fetcher(symbol, start_date, end_date)
         norm = normalize_ohlcv_dataframe(raw)
-        norm = _slice_date_range(norm, start_date, end_date)
-        if norm.empty:
-            raise HistoricalFetchError(
-                f"No ETF observations for {symbol} inside {start_date}..{end_date}"
-            )
-        validate_split_continuity(norm, symbol)
-        self._write_cached_bars(cache_path, norm)
-        return norm
+        sliced, cacheable = self._slice_and_check_cacheable(
+            norm, start_date=start_date, end_date=end_date, symbol=symbol
+        )
+        validate_split_continuity(sliced, symbol)
+        if cacheable:
+            self._write_cached_bars(cache_path, sliced)
+        return sliced
 
     def _load_live_etf_for_proxy_anchor(
         self, symbol: str, start_date: date, end_date: date
     ) -> pd.DataFrame:
         try:
             return self._load_live_etf(symbol, start_date, end_date)
-        except HistoricalFetchError:
+        except HistoricalFetchError as exc:
+            if exc.details is not None and exc.details.get("reason") == "split_discontinuity":
+                raise
             # Window ends prior to ETF inception: anchor against post-launch live close.
-            anchor_end = max(end_date, date.today())
+            _, cutoff_closed_date, _ = self._market_clock_state()
+            anchor_end = max(end_date, cutoff_closed_date)
             cache_path = self.cache_dir / _cache_filename(
                 "etf", symbol, start_date, anchor_end
             )
             cached = self._read_cached_bars(cache_path)
             if cached is not None:
-                validate_split_continuity(cached, symbol)
-                return cached
+                filtered_cached, _ = self._slice_and_check_cacheable(
+                    cached, start_date=start_date, end_date=anchor_end, symbol=symbol
+                )
+                validate_split_continuity(filtered_cached, symbol)
+                return filtered_cached
             raw = self._yf_fetcher(symbol, start_date, anchor_end)
             norm = normalize_ohlcv_dataframe(raw)
-            validate_split_continuity(norm, symbol)
-            self._write_cached_bars(cache_path, norm)
-            return norm
+            sliced, cacheable = self._slice_and_check_cacheable(
+                norm, start_date=start_date, end_date=anchor_end, symbol=symbol
+            )
+            validate_split_continuity(sliced, symbol)
+            if cacheable:
+                self._write_cached_bars(cache_path, sliced)
+            return sliced
 
     def _resolve_outage_reference_index(
         self, bars: pd.DataFrame, start_date: date, end_date: date
@@ -880,11 +940,18 @@ class HistoricalDataStore:
     ) -> HistoricalSeries:
         """Load historical series for an ETF or TRI benchmark in live or proxy mode."""
         canonical = normalize_symbol(symbol)
-        end = end_date or date.today()
+        today_ist, cutoff_closed_date, is_intraday = self._market_clock_state()
+        end = end_date or cutoff_closed_date
         start = start_date or (
             date(2011, 1, 1) if mode == "proxy_extended_2011" else date(2022, 1, 1)
         )
         if start > end:
+            if end_date is None and is_intraday and start <= today_ist:
+                raise HistoricalFetchError(
+                    f"No closed observations for {canonical} prior to open intraday date "
+                    f"{today_ist}",
+                    details={"symbol": canonical, "reason": "empty_range"},
+                )
             raise ValueError("start_date must not exceed end_date")
 
         if canonical == "NIFTY50_TRI":

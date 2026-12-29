@@ -134,6 +134,7 @@ def main(argv: Sequence[str] | None = None, *, providers: CliProviders | None = 
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     deps = providers or CliProviders()
+    base_secrets = collect_sensitive_values(deps)
 
     try:
         if args.command == "deposit":
@@ -145,7 +146,11 @@ def main(argv: Sequence[str] | None = None, *, providers: CliProviders | None = 
                 notes=args.notes,
                 providers=deps,
             )
-            print(format_result_json(res_dep) if args.json else format_deposit_report(res_dep))
+            print(
+                format_result_json(res_dep, secrets=base_secrets)
+                if args.json
+                else format_deposit_report(res_dep)
+            )
             return 0
 
         if args.command == "status":
@@ -157,7 +162,11 @@ def main(argv: Sequence[str] | None = None, *, providers: CliProviders | None = 
                 offline=args.offline,
                 providers=deps,
             )
-            print(format_result_json(res_stat) if args.json else format_status_report(res_stat))
+            print(
+                format_result_json(res_stat, secrets=base_secrets)
+                if args.json
+                else format_status_report(res_stat)
+            )
             return 0
 
         if args.command == "ticket":
@@ -172,7 +181,11 @@ def main(argv: Sequence[str] | None = None, *, providers: CliProviders | None = 
                 enable_ltcg_trim=not args.disable_ltcg_trim,
                 providers=deps,
             )
-            print(format_result_json(res_tkt) if args.json else format_ticket_report(res_tkt))
+            print(
+                format_result_json(res_tkt, secrets=base_secrets)
+                if args.json
+                else format_ticket_report(res_tkt)
+            )
             return 0
 
         if args.command == "record-fill":
@@ -195,7 +208,7 @@ def main(argv: Sequence[str] | None = None, *, providers: CliProviders | None = 
                 providers=deps,
             )
             print(
-                format_result_json(res_fill)
+                format_result_json(res_fill, secrets=base_secrets)
                 if args.json
                 else format_record_fill_report(res_fill)
             )
@@ -210,7 +223,9 @@ def main(argv: Sequence[str] | None = None, *, providers: CliProviders | None = 
                 providers=deps,
             )
             print(
-                format_result_json(res_imp) if args.json else format_import_lots_report(res_imp)
+                format_result_json(res_imp, secrets=base_secrets)
+                if args.json
+                else format_import_lots_report(res_imp)
             )
             return 0
 
@@ -227,7 +242,9 @@ def main(argv: Sequence[str] | None = None, *, providers: CliProviders | None = 
                 providers=deps,
             )
             print(
-                format_result_json(res_harv) if args.json else format_harvest_report(res_harv)
+                format_result_json(res_harv, secrets=base_secrets)
+                if args.json
+                else format_harvest_report(res_harv)
             )
             return 0
 

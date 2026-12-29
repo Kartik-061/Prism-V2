@@ -7,6 +7,7 @@ import csv
 import math
 import re
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from prism_v2.handoff_cli.context import (
     RecordFillResult,
     StatusResult,
     TicketResult,
+    _default_quote_factory,
     collect_sensitive_values,
     extract_config_file_secrets,
     format_safe_error,
@@ -268,10 +270,41 @@ def run_record_fill(
 
 
 def _safe_connect_diagnostic(q_client: object, secrets: Sequence[str]) -> str | None:
-    raw = getattr(q_client, "last_connect_error", None)
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    return format_safe_error(raw, secrets)
+    parts: list[str] = []
+    for attr in ("last_connect_error", "last_quote_error"):
+        raw = getattr(q_client, attr, None)
+        if isinstance(raw, str) and raw.strip():
+            cleaned = format_safe_error(raw, secrets)
+            if cleaned not in parts:
+                parts.append(cleaned)
+    return "; ".join(parts) if parts else None
+
+
+def _collect_preinit_secrets(
+    deps: CliProviders,
+    config_path: Path | None,
+    allow_sibling_config: bool,
+    *,
+    offline: bool = False,
+) -> list[str]:
+    secrets = list(collect_sensitive_values(deps))
+    if not offline and (
+        config_path is not None or deps.quote_client_factory is _default_quote_factory
+    ):
+        secrets.extend(extract_config_file_secrets(config_path, allow_sibling_config))
+    return secrets
+
+
+def _sanitize_quotes_warnings(
+    quotes: Mapping[str, QuoteSnapshot], secrets: Sequence[str]
+) -> dict[str, QuoteSnapshot]:
+    sanitized: dict[str, QuoteSnapshot] = {}
+    for sym, snap in quotes.items():
+        if snap.warning:
+            sanitized[sym] = replace(snap, warning=format_safe_error(snap.warning, secrets))
+        else:
+            sanitized[sym] = snap
+    return sanitized
 
 
 def run_status(
@@ -288,8 +321,9 @@ def run_status(
 ) -> StatusResult:
     """Summarize holdings, LTCG/STCG buckets, drift weights, harvests, and FY taxes."""
     deps = providers or CliProviders()
-    secrets = list(collect_sensitive_values(deps))
-    secrets.extend(extract_config_file_secrets(config_path, allow_sibling_config))
+    secrets = _collect_preinit_secrets(
+        deps, config_path, allow_sibling_config, offline=offline
+    )
     as_of = deps.today_fn()
     target_fy = indian_fy(as_of) if financial_year is None else financial_year
 
@@ -325,7 +359,9 @@ def run_status(
             symbols = sorted(set(weights) | set(state.holdings))
             q_client = deps.quote_client_factory(config_path, allow_sibling_config)
             secrets.extend(collect_sensitive_values(deps, q_client))
-            quotes = q_client.get_all_quotes(symbols, include_depth=False)
+            quotes = _sanitize_quotes_warnings(
+                q_client.get_all_quotes(symbols, include_depth=False), secrets
+            )
             banner = format_verification_banner(
                 quotes,
                 symbols,
@@ -400,8 +436,7 @@ def run_ticket(
 ) -> TicketResult:
     """Fetch live quotes + MON100 iNAV, verify live status, and plan manual CNC tickets."""
     deps = providers or CliProviders()
-    secrets = list(collect_sensitive_values(deps))
-    secrets.extend(extract_config_file_secrets(config_path, allow_sibling_config))
+    secrets = _collect_preinit_secrets(deps, config_path, allow_sibling_config)
     as_of = deps.today_fn()
     banner: str | None = None
 
@@ -429,7 +464,9 @@ def run_ticket(
         )
         q_client = deps.quote_client_factory(config_path, allow_sibling_config)
         secrets.extend(collect_sensitive_values(deps, q_client))
-        quotes = q_client.get_all_quotes(all_symbols, include_depth=True)
+        quotes = _sanitize_quotes_warnings(
+            q_client.get_all_quotes(all_symbols, include_depth=True), secrets
+        )
 
         inav_client = deps.inav_client_factory()
         mon100_inav: INavSnapshot = inav_client.fetch_inav(
@@ -551,8 +588,7 @@ def run_harvest_march(
 ) -> HarvestResult:
     """Remind open T+1 harvest rebuys, quote held EQUITY_112A sleeves, and plan Sec 112A."""
     deps = providers or CliProviders()
-    secrets = list(collect_sensitive_values(deps))
-    secrets.extend(extract_config_file_secrets(config_path, allow_sibling_config))
+    secrets = _collect_preinit_secrets(deps, config_path, allow_sibling_config)
     effective_date = deps.today_fn() if as_of_date is None else as_of_date
     banner: str | None = None
     reminder_banner = ""
@@ -579,7 +615,9 @@ def run_harvest_march(
             if held_eq_symbols:
                 q_client = deps.quote_client_factory(config_path, allow_sibling_config)
                 secrets.extend(collect_sensitive_values(deps, q_client))
-                quotes = q_client.get_all_quotes(held_eq_symbols, include_depth=False)
+                quotes = _sanitize_quotes_warnings(
+                    q_client.get_all_quotes(held_eq_symbols, include_depth=False), secrets
+                )
                 banner = format_verification_banner(
                     quotes,
                     held_eq_symbols,

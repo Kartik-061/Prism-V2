@@ -157,3 +157,55 @@ def test_fetch_nifty_direct_list_payload_and_debt_backpage_routing() -> None:
 
     assert any(u == NIFTY_INDICES_HIST_URL for u, _ in seen_urls)
     assert all(u == NIFTY_INDICES_TRI_URL for u, c in seen_urls if "NIFTY 50" in c)
+
+
+def test_load_index_enforces_intraday_cutoff_and_blocks_future_cache(tmp_path: Path) -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    import pandas as pd
+
+    from prism_v2.market_data.tri_history import HistoricalDataStore
+
+    ist = ZoneInfo("Asia/Kolkata")
+    idx_calls = [0]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        idx_calls[0] += 1
+        return httpx.Response(
+            200,
+            json=[
+                {"Date": "24 Dec 2026", "TotalReturnsIndex": "34,800.00"},
+                {"Date": "28 Dec 2026", "TotalReturnsIndex": "34,750.00"},
+            ],
+        )
+
+    transport = httpx.MockTransport(handler)
+    cache_dir = tmp_path / "idx_cache"
+    with httpx.Client(transport=transport) as client:
+        store_intraday = HistoricalDataStore(
+            cache_dir=cache_dir,
+            http_client=client,
+            now_fn=lambda: datetime(2026, 12, 28, 10, 15, tzinfo=ist),
+        )
+        tri = store_intraday.get_series(
+            "NIFTY50_TRI",
+            start_date=date(2026, 12, 1),
+            end_date=date(2026, 12, 28),
+        )
+        assert tri.bars.index[-1] == pd.Timestamp("2026-12-24")
+        assert not (cache_dir / "idx_NIFTY_50_2026-12-01_2026-12-28.csv").exists()
+
+        # Future end_date after close must also NOT freeze an incomplete future cache
+        store_after = HistoricalDataStore(
+            cache_dir=cache_dir,
+            http_client=client,
+            now_fn=lambda: datetime(2026, 12, 28, 16, 0, tzinfo=ist),
+        )
+        tri_future = store_after.get_series(
+            "NIFTY50_TRI",
+            start_date=date(2026, 12, 1),
+            end_date=date(2026, 12, 31),
+        )
+        assert tri_future.bars.index[-1] == pd.Timestamp("2026-12-28")
+        assert not (cache_dir / "idx_NIFTY_50_2026-12-01_2026-12-31.csv").exists()

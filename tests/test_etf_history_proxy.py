@@ -502,3 +502,148 @@ def test_bridge_index_outage_gaps_restores_covid_hole_and_spares_sparse_inputs(
     finally:
         offline_client.close()
 
+
+def test_intraday_market_hours_strips_unclosed_bar_and_skips_incomplete_disk_cache(
+    tmp_path: Path,
+) -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    ist = ZoneInfo("Asia/Kolkata")
+    yf_calls: list[tuple[date, date]] = []
+
+    def fake_yf(symbol: str, start: date, end: date) -> pd.DataFrame:
+        yf_calls.append((start, end))
+        if end >= date(2026, 12, 28):
+            return _make_ohlcv(
+                ["2026-12-23", "2026-12-24", "2026-12-28"],
+                [290.38, 288.53, 288.05],
+            )
+        return _make_ohlcv(["2026-12-23", "2026-12-24"], [290.38, 288.53])
+
+    cache_dir = tmp_path / "cache"
+    store_intraday = HistoricalDataStore(
+        cache_dir=cache_dir,
+        yf_fetcher=fake_yf,
+        now_fn=lambda: datetime(2026, 12, 28, 10, 15, tzinfo=ist),
+    )
+
+    # 1. Explicit today's end_date before 15:35 IST strips unclosed bar & refuses to cache it
+    explicit_today = store_intraday.get_series(
+        "NIFTYBEES",
+        mode="live_only",
+        start_date=date(2026, 12, 1),
+        end_date=date(2026, 12, 28),
+    )
+    assert explicit_today.bars.index[-1] == pd.Timestamp("2026-12-24")
+    assert not (cache_dir / "etf_NIFTYBEES.NS_2026-12-01_2026-12-28.csv").exists()
+
+    # 2. Default end_date=None before 15:35 IST resolves to completed previous day cleanly
+    default_today = store_intraday.get_series(
+        "NIFTYBEES",
+        mode="live_only",
+        start_date=date(2026, 12, 1),
+    )
+    assert default_today.bars.index[-1] == pd.Timestamp("2026-12-24")
+    assert not (cache_dir / "etf_NIFTYBEES.NS_2026-12-01_2026-12-28.csv").exists()
+
+    # 3. Pre-existing poisoned cache file dated 2026-12-28 must still drop today's unclosed bar
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    poisoned_path = cache_dir / "etf_NIFTYBEES.NS_2026-12-01_2026-12-28.csv"
+    _make_ohlcv(
+        ["2026-12-23", "2026-12-24", "2026-12-28"], [290.38, 288.53, 288.05]
+    ).to_csv(poisoned_path, index_label="Date")
+    from_poisoned = store_intraday.get_series(
+        "NIFTYBEES",
+        mode="live_only",
+        start_date=date(2026, 12, 1),
+        end_date=date(2026, 12, 28),
+    )
+    assert from_poisoned.bars.index[-1] == pd.Timestamp("2026-12-24")
+
+    # 4. After 15:35 IST close, today's EOD close IS kept and cached cleanly
+    poisoned_path.unlink()
+    store_post_close = HistoricalDataStore(
+        cache_dir=cache_dir,
+        yf_fetcher=fake_yf,
+        now_fn=lambda: datetime(2026, 12, 28, 16, 0, tzinfo=ist),
+    )
+    closed_today = store_post_close.get_series(
+        "NIFTYBEES",
+        mode="live_only",
+        start_date=date(2026, 12, 1),
+        end_date=date(2026, 12, 28),
+    )
+    assert closed_today.bars.index[-1] == pd.Timestamp("2026-12-28")
+    assert poisoned_path.exists()
+    assert len(yf_calls) == 3
+
+    # 5. Future end_date after close (> today_ist) does not persist an incomplete cache file
+    future_s = store_post_close.get_series(
+        "NIFTYBEES",
+        mode="live_only",
+        start_date=date(2026, 12, 1),
+        end_date=date(2026, 12, 31),
+    )
+    assert future_s.bars.index[-1] == pd.Timestamp("2026-12-28")
+    assert not (cache_dir / "etf_NIFTYBEES.NS_2026-12-01_2026-12-31.csv").exists()
+
+    # 6. start_date == today_ist with end_date=None before 15:35 IST raises HistoricalFetchError
+    with pytest.raises(HistoricalFetchError):
+        store_intraday.get_series("NIFTYBEES", start_date=date(2026, 12, 28))
+
+    # 7. _load_live_etf_for_proxy_anchor strips unclosed today_ist & skips future-cache leaks
+    anchor_calls = [0]
+
+    def anchor_yf(symbol: str, start: date, end: date) -> pd.DataFrame:
+        anchor_calls[0] += 1
+        return _make_ohlcv(
+            ["2024-02-01", "2026-12-24", "2026-12-28"],
+            [100.0, 117.66, 117.68],
+        )
+
+    rate_pre_csv = tmp_path / "rate_pre.csv"
+    rate_pre_csv.write_text(
+        "Date,Close\n2023-01-02,2000.0\n2024-02-01,2100.0\n",
+        encoding="utf-8",
+    )
+    store_anchor = HistoricalDataStore(
+        cache_dir=tmp_path / "cache_anchor",
+        yf_fetcher=anchor_yf,
+        index_csv_overrides={"Nifty 1D Rate Index": rate_pre_csv},
+        now_fn=lambda: datetime(2026, 12, 28, 10, 15, tzinfo=ist),
+    )
+    pre_liq = store_anchor.get_series(
+        "LIQUIDCASE",
+        mode="proxy_extended_2011",
+        start_date=date(2023, 1, 2),
+        end_date=date(2023, 12, 29),
+    )
+    assert pre_liq.origin == HistoryOrigin.PROXY_HISTORY
+    assert anchor_calls[0] == 2
+    anchor_cache = tmp_path / "cache_anchor" / "etf_LIQUIDCASE.NS_2023-01-02_2026-12-27.csv"
+    assert anchor_cache.exists()
+    cached_df = pd.read_csv(anchor_cache, index_col=0, parse_dates=True)
+    assert pd.Timestamp("2026-12-28") not in cached_df.index
+
+    # 8. Split discontinuity inside proxy_extended_2011 fails immediately without redundant refetch
+    split_calls = [0]
+
+    def split_yf(symbol: str, start: date, end: date) -> pd.DataFrame:
+        split_calls[0] += 1
+        return _make_ohlcv(["2024-01-01", "2024-01-02"], [200.0, 90.0])
+
+    store_split = HistoricalDataStore(
+        cache_dir=tmp_path / "cache_split",
+        yf_fetcher=split_yf,
+        now_fn=lambda: datetime(2026, 12, 28, 16, 0, tzinfo=ist),
+    )
+    with pytest.raises(HistoricalFetchError, match="split"):
+        store_split.get_series(
+            "NIFTYBEES",
+            mode="proxy_extended_2011",
+            start_date=date(2023, 1, 1),
+            end_date=date(2024, 1, 5),
+        )
+    assert split_calls[0] == 1
+

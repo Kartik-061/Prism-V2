@@ -411,3 +411,161 @@ def test_connect_records_redacted_last_connect_error_and_clears_on_success(
 
     assert client_flaky.connect() is True
     assert client_flaky.last_connect_error is None
+
+
+def test_post_connect_quote_errors_record_redacted_last_quote_error_and_reset_when_healthy(
+    tmp_path: Path,
+) -> None:
+    _write_creds(tmp_path)
+    calls = [0]
+
+    class QuoteFailureSession:
+        def __init__(self, api_key: str) -> None:
+            self.api_key = api_key
+
+        def generateSession(self, clientCode: str, password: str, totp: str) -> dict[str, Any]:
+            return {"status": True, "data": {"jwtToken": "Bearer OK_JWT"}}
+
+        def getfeedToken(self) -> str:
+            return "FEED_OK"
+
+        def getMarketData(
+            self, mode: str, exchangeTokens: dict[str, list[str]]
+        ) -> dict[str, Any]:
+            calls[0] += 1
+            if calls[0] == 1:
+                return {
+                    "status": False,
+                    "errorcode": "AB1004",
+                    "message": "Rate limit exceeded for DUMMY_KEY pin=1234",
+                }
+            return {
+                "status": True,
+                "data": {
+                    "fetched": [
+                        {
+                            "tradingSymbol": "NIFTYBEES-EQ",
+                            "symbolToken": "10576",
+                            "ltp": 287.60,
+                            "depth": {
+                                "buy": [{"price": 287.55, "quantity": 100, "orders": 1}],
+                                "sell": [{"price": 287.65, "quantity": 100, "orders": 1}],
+                            },
+                        }
+                    ]
+                },
+            }
+
+        def ltpData(self, exchange: str, tradingsymbol: str, symboltoken: str) -> dict[str, Any]:
+            if calls[0] == 1:
+                return {
+                    "status": False,
+                    "errorcode": "AB2001",
+                    "message": "Token blocked Bearer JWT_RAW_XYZ",
+                }
+            return {"status": False}
+
+    client = AngelOneQuoteClient(
+        project_root=tmp_path,
+        allow_sibling_config=False,
+        smart_connect_factory=QuoteFailureSession,
+        rate_limit_sleep=0.0,
+        auto_connect=True,
+    )
+    assert client.is_connected is True
+
+    degraded = client.get_all_quotes(["NIFTYBEES"])
+    snap_bad = degraded["NIFTYBEES.NS"]
+    assert snap_bad.source == QuoteSource.UNAVAILABLE
+    assert client.last_quote_error is not None
+    assert "AB1004" in client.last_quote_error or "AB2001" in client.last_quote_error
+    assert "DUMMY_KEY" not in client.last_quote_error
+    assert "1234" not in client.last_quote_error
+    assert "JWT_RAW_XYZ" not in client.last_quote_error
+    assert snap_bad.warning is not None
+    assert client.last_quote_error in snap_bad.warning
+
+    healthy = client.get_all_quotes(["NIFTYBEES"])
+    assert healthy["NIFTYBEES.NS"].source == QuoteSource.ANGEL_ONE_LIVE
+    assert client.last_quote_error is None
+
+
+def test_unconfigured_credentials_diagnostic_dict_redaction_and_per_symbol_isolation(
+    tmp_path: Path,
+) -> None:
+    from prism_v2.market_data.angel_one import BrokerCredentials, _sanitize_broker_error
+
+    # 1. Missing credentials under auto_connect=True populates last_connect_error
+    no_creds = AngelOneQuoteClient(
+        project_root=tmp_path,
+        allow_sibling_config=False,
+        auto_connect=True,
+    )
+    assert no_creds.is_connected is False
+    assert no_creds.last_connect_error == "Angel One credentials not configured"
+
+    # 2. Dict/JSON-quoted secrets + active tokens redacted without splitting [REDACTED]
+    creds = BrokerCredentials(
+        api_key="SECRET_API_VAL",
+        client_code="CL900",
+        pin="0987",
+        totp_key=pyotp.random_base32(),
+    )
+    raw_msg = (
+        "{'refreshToken': 'REF_SECRET_999', 'feedToken': 'FEED_SEC_1', "
+        "'X-PrivateKey': 'PRIV_ABC', \"password\": \"space pass\"} "
+        "Bearer MY_LIVE_JWT_TOKEN extra=" + ("x" * 240)
+    )
+    sanitized = _sanitize_broker_error(
+        raw_msg,
+        creds,
+        extra_secrets=("MY_LIVE_JWT_TOKEN", "FEED_SEC_1"),
+    )
+    for leaked in ("REF_SECRET_999", "FEED_SEC_1", "PRIV_ABC", "space pass", "MY_LIVE_JWT_TOKEN"):
+        assert leaked not in sanitized
+    assert not sanitized.endswith("[REDAC")
+
+    # 3. Cross-symbol isolation + connect() clearing stale last_quote_error
+    _write_creds(tmp_path)
+
+    class PerSymSession:
+        def __init__(self, api_key: str) -> None:
+            self.api_key = api_key
+
+        def generateSession(self, clientCode: str, password: str, totp: str) -> dict[str, Any]:
+            return {"status": True, "data": {"jwtToken": "Bearer OK_JWT"}}
+
+        def getfeedToken(self) -> str:
+            return "FEED_OK"
+
+        def getMarketData(self, mode: str, exchangeTokens: dict[str, list[str]]) -> dict[str, Any]:
+            return {"status": True, "data": {"fetched": []}}
+
+        def ltpData(self, exchange: str, tradingsymbol: str, symboltoken: str) -> dict[str, Any]:
+            if tradingsymbol == "MON100-EQ" and symboltoken == "22739":
+                return {"status": False, "errorcode": "AB2001", "message": "MON_TRANSIENT"}
+            if tradingsymbol == "MON100-EQ" and symboltoken == "14925":
+                return {"status": True, "data": {"ltp": 280.0}}
+            if tradingsymbol == "GOLDBEES-EQ":
+                return {"status": False, "errorcode": "AB1018", "message": "Token unavailable"}
+            return {"status": True, "data": None}
+
+    p_client = AngelOneQuoteClient(
+        project_root=tmp_path,
+        allow_sibling_config=False,
+        smart_connect_factory=PerSymSession,
+        rate_limit_sleep=0.0,
+        auto_connect=True,
+    )
+    out = p_client.get_all_quotes(["MON100", "GOLDBEES", "NIFTYBEES"])
+    assert out["MON100.NS"].source == QuoteSource.ANGEL_ONE_LIVE
+    assert out["GOLDBEES.NS"].warning is not None
+    assert "MON_TRANSIENT" not in out["GOLDBEES.NS"].warning
+    assert "AB1018" in out["GOLDBEES.NS"].warning
+    assert out["NIFTYBEES.NS"].warning is not None
+    assert p_client.last_quote_error is not None
+    assert "MON_TRANSIENT" not in p_client.last_quote_error
+
+    # Reconnect clears stale last_quote_error
+    assert p_client.connect() is True
+    assert p_client.last_quote_error is None

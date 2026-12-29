@@ -16,6 +16,7 @@ from prism_v2.handoff_cli.context import (
     RecordFillResult,
     StatusResult,
     TicketResult,
+    format_safe_error,
 )
 from prism_v2.market_data.contracts import INavSnapshot, INavSource, QuoteSnapshot, QuoteSource
 
@@ -309,7 +310,9 @@ def format_harvest_report(result: HarvestResult) -> str:
     return "\n".join(lines)
 
 
-def _to_json_plain(obj: object) -> object:
+def _to_json_plain(obj: object, *, secrets: Sequence[str] = ()) -> object:
+    if isinstance(obj, str):
+        return format_safe_error(obj, secrets)
     if isinstance(obj, (date, datetime)):
         return obj.isoformat()
     if isinstance(obj, Enum):
@@ -317,14 +320,17 @@ def _to_json_plain(obj: object) -> object:
     if isinstance(obj, Path):
         return str(obj)
     if is_dataclass(obj) and not isinstance(obj, type):
-        return {f.name: _to_json_plain(getattr(obj, f.name)) for f in fields(obj)}
+        return {
+            f.name: _to_json_plain(getattr(obj, f.name), secrets=secrets)
+            for f in fields(obj)
+        }
     if isinstance(obj, Mapping):
-        return {str(k): _to_json_plain(v) for k, v in obj.items()}
+        return {str(k): _to_json_plain(v, secrets=secrets) for k, v in obj.items()}
     if isinstance(obj, (tuple, list)):
-        return [_to_json_plain(item) for item in obj]
+        return [_to_json_plain(item, secrets=secrets) for item in obj]
     return obj
 
 
-def format_result_json(result: object) -> str:
-    """Serialize any handoff_cli result object deterministically to JSON."""
-    return json.dumps(_to_json_plain(result), indent=2, allow_nan=False)
+def format_result_json(result: object, *, secrets: Sequence[str] = ()) -> str:
+    """Serialize any handoff_cli result object deterministically to redacted JSON."""
+    return json.dumps(_to_json_plain(result, secrets=secrets), indent=2, allow_nan=False)

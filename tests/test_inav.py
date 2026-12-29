@@ -47,6 +47,11 @@ def test_motilal_payload_parsers_support_json_list_and_html_table() -> None:
     assert parse_motilal_inav_payload(payload_list) == pytest.approx(183.2)
     html = "<table><tr><td>MON100</td><td>iNAV: ₹1,185.75</td></tr></table>"
     assert parse_motilal_inav_payload(html) == pytest.approx(1185.75)
+    # Bare currency numbers near MON100 without an explicit iNAV label must return None
+    assert (
+        parse_motilal_inav_payload("<table><tr><td>MON100</td><td>AUM ₹9,000 Cr</td></tr></table>")
+        is None
+    )
     # Stray numbers (Nasdaq 100 / ISIN) without explicit iNAV/currency marker must return None
     assert (
         parse_motilal_inav_payload("<table><tr><td>MON100</td><td>Nasdaq 100</td></tr></table>")
@@ -105,7 +110,7 @@ def test_live_motilal_json_inav_parse() -> None:
     assert snap.timestamp_ist is not None
 
 
-def test_fallback_to_nse_inav_when_motilal_fails() -> None:
+def test_live_nse_legacy_schema_primary_inav_parse() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         if url == MOTILAL_INAV_URL:
@@ -124,6 +129,42 @@ def test_fallback_to_nse_inav_when_motilal_fails() -> None:
 
     assert snap.inav == pytest.approx(182.10)
     assert snap.source == INavSource.NSE_INAV_LIVE
+
+
+def test_fallback_to_motilal_when_nse_fails_and_inav_flag_checks() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://www.nseindia.com/get-quotes/equity?symbol=MON100":
+            return httpx.Response(200, text="ok")
+        if url == NSE_MON100_URL:
+            return httpx.Response(403, text="Forbidden")
+        if url == MOTILAL_INAV_URL:
+            return httpx.Response(
+                200,
+                json={"data": [{"symbol": "MON100", "iNav": "182.10"}]},
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(transport=transport) as http_client:
+        client = Mon100InavClient(http_client=http_client)
+        snap = client.fetch_inav()
+
+    assert snap.inav == pytest.approx(182.10)
+    assert snap.source == INavSource.MOTILAL_LIVE
+
+    # Reject isINav: "False" inside metaData or top-level target as well as priceInfo
+    meta_inactive = json.dumps(
+        {
+            "equityResponse": [
+                {
+                    "metaData": {"symbol": "MON100", "isINav": "False"},
+                    "priceInfo": {"inav": 254.79},
+                }
+            ]
+        }
+    )
+    assert parse_nse_inav_payload(meta_inactive) is None
 
 
 def test_fail_closed_unavailable_never_synthesizes_inav() -> None:
@@ -277,3 +318,69 @@ def test_live_nse_next_api_fallback_and_cookie_warmup_headers(
         "https://www.nseindia.com/get-quotes/equity?symbol=MON100",
         "en-US,en;q=0.9",
     ) in seen_requests
+    # NSE NextApi primary should resolve without wasting a roundtrip to Motilal SPA
+    assert not any(url == MOTILAL_INAV_URL for url, _, _ in seen_requests)
+
+
+def test_pooled_http_client_still_warms_nse_cookies() -> None:
+    seen_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        seen_urls.append(url)
+        if url == "https://www.nseindia.com/get-quotes/equity?symbol=MON100":
+            return httpx.Response(200, text="cookie-ok")
+        if url == NSE_MON100_URL:
+            assert request.headers.get("referer") == (
+                "https://www.nseindia.com/get-quotes/equity?symbol=MON100"
+            )
+            return httpx.Response(
+                200,
+                json={
+                    "equityResponse": [
+                        {
+                            "metaData": {"symbol": "MON100"},
+                            "priceInfo": {"inav": 254.90, "isINav": "True"},
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(transport=transport) as pooled:
+        pooled_client = Mon100InavClient(http_client=pooled)
+        snap = pooled_client.fetch_inav()
+        snap2 = pooled_client.fetch_inav()
+
+    assert snap.source == INavSource.NSE_INAV_LIVE
+    assert snap2.source == INavSource.NSE_INAV_LIVE
+    assert snap.inav == pytest.approx(254.90)
+    # Pooled client warms NSE cookies only once across repeated fetch_inav calls
+    assert seen_urls == [
+        "https://www.nseindia.com/get-quotes/equity?symbol=MON100",
+        NSE_MON100_URL,
+        NSE_MON100_URL,
+    ]
+
+
+def test_warmup_timeout_aborts_nse_immediately_before_second_wait() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        calls.append(url)
+        if url == "https://www.nseindia.com/get-quotes/equity?symbol=MON100":
+            raise httpx.ReadTimeout("warmup timeout", request=request)
+        if url == NSE_MON100_URL:
+            raise AssertionError("Should not fire un-cookied NSE request after warmup timeout")
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as pooled:
+        snap = Mon100InavClient(http_client=pooled, timeout_seconds=5.0).fetch_inav()
+
+    assert snap.source == INavSource.UNAVAILABLE
+    assert calls == [
+        "https://www.nseindia.com/get-quotes/equity?symbol=MON100",
+        MOTILAL_INAV_URL,
+    ]

@@ -739,6 +739,7 @@ def test_cli_hardening_status_drift_reminders_csv_redaction_and_bounds(
 
 def test_handoff_cli_surfaces_redacted_connect_diagnostic_without_secrets(
     tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     db_file = tmp_path / "diag.db"
     totp_val = "JBSWY3DPEHPK3PXP"
@@ -794,3 +795,107 @@ def test_handoff_cli_surfaces_redacted_connect_diagnostic_without_secrets(
     for sec in ("DIAG_SECRET_KEY", "0456", "hdr.pay.sig"):
         assert sec not in exc_tkt.value.banner
         assert sec not in exc_tkt.value.message
+
+    # Quote-fetch runtime diagnostic (last_quote_error when connect succeeded) also surfaces
+    class QuoteErrClient:
+        credentials = DiagQuoteClient.credentials
+        last_connect_error = None
+        last_quote_error = "AB1004: Rate limit hit for DIAG_SECRET_KEY"
+
+        def get_all_quotes(
+            self,
+            symbols: Sequence[str] | None = None,
+            *,
+            include_depth: bool = True,
+        ) -> dict[str, QuoteSnapshot]:
+            syms = symbols or ("NIFTYBEES.NS",)
+            return {
+                sym: _make_quote(sym, None, source=QuoteSource.UNAVAILABLE, with_depth=False)
+                for sym in syms
+            }
+
+    qerr_prov = CliProviders(
+        quote_client_factory=lambda _c, _s: QuoteErrClient(),
+        inav_client_factory=lambda: _FakeInavClient(
+            INavSnapshot("MON100.NS", None, None, INavSource.UNAVAILABLE, error="offline")
+        ),
+        today_fn=lambda: date(2026, 12, 28),
+    )
+    qerr_stat = run_status(db_path=db_file, providers=qerr_prov)
+    assert qerr_stat.verification_banner is not None
+    assert "AB1004: Rate limit hit" in qerr_stat.verification_banner
+    assert "DIAG_SECRET_KEY" not in qerr_stat.verification_banner
+
+    # Omni-Terminal pre-init secret redaction matches AngelOneQuoteClient._SIBLING_REPOS
+    from prism_v2.handoff_cli.context import extract_config_file_secrets
+
+    codex_dir = tmp_path / "CODEX"
+    prism_root = codex_dir / "Prism-V2"
+    omni_cfg = codex_dir / "Omni-Terminal" / "config" / "broker_angel_one.json"
+    prism_root.mkdir(parents=True)
+    omni_cfg.parent.mkdir(parents=True)
+    omni_cfg.write_text(
+        json.dumps(
+            {
+                "API_KEY": "OMNI_SECRET_99",
+                "CLIENT_CODE": "OMNI1",
+                "PIN": 888,
+                "TOTP_KEY": "JBSWY3DPEHPK3PXP",
+                "broker": "Angel",
+                "notes": "live",
+            }
+        ),
+        encoding="utf-8",
+    )
+    extracted = extract_config_file_secrets(None, True, project_root=prism_root)
+    assert "OMNI_SECRET_99" in extracted
+    assert "888" in extracted
+    assert "Angel" not in extracted
+    assert "live" not in extracted
+
+    # --json output redacts sensitive QuoteSnapshot.warning / diagnostic values cleanly
+    class LeakyWarningQuoteClient:
+        credentials = DiagQuoteClient.credentials
+        last_connect_error = None
+        last_quote_error = None
+
+        def get_all_quotes(
+            self,
+            symbols: Sequence[str] | None = None,
+            *,
+            include_depth: bool = True,
+        ) -> dict[str, QuoteSnapshot]:
+            syms = symbols or ("NIFTYBEES.NS",)
+            return {
+                sym: QuoteSnapshot(
+                    symbol=sym,
+                    trading_symbol=sym.replace(".NS", "-EQ"),
+                    token="10576",
+                    ltp=None,
+                    timestamp_ist=datetime(2026, 12, 28, 10, 0, tzinfo=IST),
+                    source=QuoteSource.UNAVAILABLE,
+                    depth=None,
+                    warning="Failed DIAG_SECRET_KEY pin=0456 Bearer raw_jwt_abc",
+                )
+                for sym in syms
+            }
+
+    leaky_prov = CliProviders(
+        quote_client_factory=lambda _c, _s: LeakyWarningQuoteClient(),
+        today_fn=lambda: date(2026, 12, 28),
+    )
+    capsys.readouterr()
+    rc = main(["status", "--db", str(db_file), "--json"], providers=leaky_prov)
+    assert rc == 0
+    json_out = capsys.readouterr().out
+    assert "DIAG_SECRET_KEY" not in json_out
+    assert "0456" not in json_out
+    assert "raw_jwt_abc" not in json_out
+
+    # Test filesystem isolation: run_status/run_ticket with mocked provider never read host configs
+    assert (
+        run_status(db_path=db_file, offline=True, providers=leaky_prov).as_of_date
+        == date(2026, 12, 28)
+    )
+    fake_host_cfg = extract_config_file_secrets(None, True, project_root=tmp_path)
+    assert fake_host_cfg == ()

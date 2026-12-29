@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import math
 import re
+import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime
+from urllib.parse import urlparse
 
 import httpx
 
@@ -32,6 +33,10 @@ _BROWSER_HEADERS = {
     ),
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "en-US,en;q=0.9",
+}
+_HTML_WARMUP_HEADERS = {
+    **_BROWSER_HEADERS,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 }
 _VALID_MON100_SYMBOLS = {"MON100", "MON100-EQ"}
 
@@ -97,7 +102,7 @@ def parse_motilal_inav_payload(raw_text: str) -> float | None:
     ):
         segment = row_match.group(1)[:200]
         labeled = re.search(
-            r"(?:iNAV\s*[:=]?\s*(?:₹|INR)?\s*|(?:₹|INR)\s*)([0-9][0-9,]*(?:\.\d+)?)",
+            r"iNAV\s*[:=]?\s*(?:₹|INR)?\s*([0-9][0-9,]*(?:\.\d+)?)",
             segment,
             re.IGNORECASE,
         )
@@ -154,6 +159,13 @@ def parse_nse_inav_payload(raw_text: str) -> float | None:
     sym = _extract_nse_symbol(target)
     if sym not in _VALID_MON100_SYMBOLS:
         return None
+    if not _is_inav_flag_active(target):
+        return None
+
+    for sec_key in ("metaData", "metadata", "info"):
+        sec = target.get(sec_key)
+        if isinstance(sec, Mapping) and not _is_inav_flag_active(sec):
+            return None
 
     price_info = target.get("priceInfo")
     if isinstance(price_info, Mapping):
@@ -187,6 +199,69 @@ class Mon100InavClient:
         self.nse_url = nse_url
         self.timeout_seconds = timeout_seconds
         self._http_client = http_client
+        self._nse_cookies_warmed = False
+
+    def _warmup_url_for(self, target_url: str) -> str:
+        if target_url == NSE_MON100_URL:
+            return _NSE_HOME_URL
+        parsed = urlparse(target_url)
+        if parsed.scheme and parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}/"
+        return _NSE_HOME_URL
+
+    def _warm_cookies(
+        self,
+        client: httpx.Client,
+        warmup_url: str,
+        deadline: float,
+        *,
+        pass_timeout_kwarg: bool,
+    ) -> bool:
+        remaining = max(0.1, deadline - time.monotonic())
+        try:
+            if pass_timeout_kwarg:
+                resp = client.get(
+                    warmup_url,
+                    headers=_HTML_WARMUP_HEADERS,
+                    timeout=remaining,
+                    follow_redirects=True,
+                )
+            else:
+                resp = client.get(
+                    warmup_url, headers=_HTML_WARMUP_HEADERS, timeout=remaining
+                )
+        except httpx.TimeoutException:
+            raise
+        except httpx.HTTPError:
+            return False
+        return resp.status_code < 400
+
+    def _fetch_with_client(
+        self,
+        client: httpx.Client,
+        url: str,
+        headers: dict[str, str],
+        deadline: float,
+        warmup_url: str,
+        *,
+        warm_nse_cookies: bool,
+        is_pooled: bool,
+    ) -> str:
+        if warm_nse_cookies and not (is_pooled and self._nse_cookies_warmed):
+            _ = self._warm_cookies(
+                client, warmup_url, deadline, pass_timeout_kwarg=is_pooled
+            )
+            if is_pooled:
+                self._nse_cookies_warmed = True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise httpx.ReadTimeout("NSE iNAV total timeout budget exhausted")
+        if is_pooled:
+            resp = client.get(url, headers=headers, timeout=remaining, follow_redirects=True)
+        else:
+            resp = client.get(url, headers=headers, timeout=remaining)
+        resp.raise_for_status()
+        return resp.text
 
     def _get_text(
         self,
@@ -199,20 +274,30 @@ class Mon100InavClient:
         if referer is not None:
             headers["Referer"] = referer
 
+        deadline = time.monotonic() + max(0.1, self.timeout_seconds)
+        warmup_url = self._warmup_url_for(url)
+
         if self._http_client is not None:
-            resp = self._http_client.get(
-                url, headers=headers, timeout=self.timeout_seconds, follow_redirects=True
+            return self._fetch_with_client(
+                self._http_client,
+                url,
+                headers,
+                deadline,
+                warmup_url,
+                warm_nse_cookies=warm_nse_cookies,
+                is_pooled=True,
             )
-            resp.raise_for_status()
-            return resp.text
 
         with httpx.Client(timeout=self.timeout_seconds, follow_redirects=True) as client:
-            if warm_nse_cookies:
-                with contextlib.suppress(httpx.HTTPError):
-                    client.get(_NSE_HOME_URL, headers=_BROWSER_HEADERS)
-            resp = client.get(url, headers=headers)
-            resp.raise_for_status()
-            return resp.text
+            return self._fetch_with_client(
+                client,
+                url,
+                headers,
+                deadline,
+                warmup_url,
+                warm_nse_cookies=warm_nse_cookies,
+                is_pooled=False,
+            )
 
     def fetch_inav(self, manual_override: float | None = None) -> INavSnapshot:
         """Fetch MON100 iNAV from manual override or live Motilal/NSE endpoints."""
@@ -237,20 +322,6 @@ class Mon100InavClient:
         errors: list[str] = []
 
         try:
-            motilal_text = self._get_text(self.motilal_url)
-            inav_val = parse_motilal_inav_payload(motilal_text)
-            if inav_val is not None:
-                return INavSnapshot(
-                    symbol="MON100.NS",
-                    inav=inav_val,
-                    timestamp_ist=datetime.now(IST),
-                    source=INavSource.MOTILAL_LIVE,
-                )
-            errors.append("Motilal payload did not contain valid MON100 iNAV")
-        except Exception as exc:
-            errors.append(f"Motilal fetch failed: {type(exc).__name__}")
-
-        try:
             nse_text = self._get_text(
                 self.nse_url,
                 referer=_NSE_HOME_URL,
@@ -267,6 +338,20 @@ class Mon100InavClient:
             errors.append("NSE payload did not contain valid MON100 iNavValue")
         except Exception as exc:
             errors.append(f"NSE fetch failed: {type(exc).__name__}")
+
+        try:
+            motilal_text = self._get_text(self.motilal_url)
+            inav_val = parse_motilal_inav_payload(motilal_text)
+            if inav_val is not None:
+                return INavSnapshot(
+                    symbol="MON100.NS",
+                    inav=inav_val,
+                    timestamp_ist=datetime.now(IST),
+                    source=INavSource.MOTILAL_LIVE,
+                )
+            errors.append("Motilal payload did not contain valid MON100 iNAV")
+        except Exception as exc:
+            errors.append(f"Motilal fetch failed: {type(exc).__name__}")
 
         return INavSnapshot(
             symbol="MON100.NS",

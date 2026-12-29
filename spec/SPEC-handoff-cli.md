@@ -59,7 +59,7 @@ tests/
 - **Injectable Dependencies (`CliProviders` dataclass):**
   - Accepts custom `quote_client_factory`, `inav_client_factory`, `ledger_factory`, `today_fn: Callable[[], date]`, and `redact_secrets: Sequence[str]` so unit/integration/parity tests run 100% offline with zero live SmartAPI or HTTP calls.
 - **Credential & Error Redaction (`format_safe_error`):**
-  - Strips any configured API keys, client codes, PINs, TOTP secrets, JWT tokens, and bearer strings before writing diagnostics or exceptions to stdout/stderr. Never logs raw credential objects.
+  - Strips any configured API keys, client codes, PINs, TOTP secrets, JWT tokens, and bearer strings (including pre-init sibling repo secrets across `Prism-Terminal`, `Sector-Terminal`, and `Omni-Terminal`) and surfaces redacted broker `last_connect_error` / `last_quote_error` diagnostics safely when quotes degrade. Never logs raw credential objects.
 
 ### 2. Mandatory Per-Symbol Verification Banner (`formatter.py`)
 
