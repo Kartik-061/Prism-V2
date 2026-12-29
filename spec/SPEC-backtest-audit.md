@@ -1,7 +1,7 @@
 # Spec: backtest-audit — V1
 
-**Capability Map Ref:** [capability-map.md](file:///e:/Project%20CODEX/Prism-V2/spec/capability-map.md) (`backtest-audit`)  
-**Depends On:** [SPEC-market-data.md](file:///e:/Project%20CODEX/Prism-V2/spec/SPEC-market-data.md) (`market-data`), [SPEC-tax-ledger.md](file:///e:/Project%20CODEX/Prism-V2/spec/SPEC-tax-ledger.md) (`tax-ledger`), [SPEC-rebalancer.md](file:///e:/Project%20CODEX/Prism-V2/spec/SPEC-rebalancer.md) (`rebalancer`)  
+**Capability Map Ref:** [capability-map.md](capability-map.md) (`backtest-audit`)  
+**Depends On:** [SPEC-market-data.md](SPEC-market-data.md) (`market-data`), [SPEC-tax-ledger.md](SPEC-tax-ledger.md) (`tax-ledger`), [SPEC-rebalancer.md](SPEC-rebalancer.md) (`rebalancer`)  
 **Status:** Approved (Phase 1 Spec Approved with Resolved Open Questions & Seed/TWR/Tax Refinements — Ready for Phase 2/3 Plan & Tasks)
 
 ## Objective

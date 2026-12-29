@@ -1,8 +1,8 @@
 # Project CODEX — Workspace Rules & Institutional Memory (`Prism-V2`)
 
-## Who We Are & Ecosystem Context (E:\Project CODEX)
+## Who We Are & Ecosystem Context (Project CODEX)
 This project belongs to **Project CODEX**, a quantitative research and personal portfolio engineering ecosystem in India (NSE/MCX/Global ETFs).
-You have sibling reference repos under `E:\Project CODEX` (strictly READ-ONLY unless explicitly told otherwise):
+You have sibling reference repos under the parent Project CODEX workspace (strictly READ-ONLY unless explicitly told otherwise):
 - **Active live/paper benchmark**: `Forge-Terminal` (NSE Nifty Midcap 150 top-30 EOM momentum, 27.08% net backtest CAGR; currently paper-incubating since 2026-10-06).
 - **Halted MCX testbed**: `MCX-Terminal` (Crude/NG ORB; aligned B1.1 showed +4.50% CAGR t=0.37; halted 2026-12-26 after 6-loss streak awaiting `v1.0.2` deploy).
 - **Predecessor V1**: `Prism-Terminal` (83-line manual 5-ETF SIP calculator + FIFO exit-tax audit).

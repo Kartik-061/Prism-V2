@@ -1,7 +1,7 @@
 # Spec: tax-ledger — V1
 
-**Capability Map Ref:** [capability-map.md](file:///e:/Project%20CODEX/Prism-V2/spec/capability-map.md) (`tax-ledger`)  
-**Depends On:** [SPEC-market-data.md](file:///e:/Project%20CODEX/Prism-V2/spec/SPEC-market-data.md) (`market-data`)  
+**Capability Map Ref:** [capability-map.md](capability-map.md) (`tax-ledger`)  
+**Depends On:** [SPEC-market-data.md](SPEC-market-data.md) (`market-data`)  
 **Status:** Approved (Phase 1 Spec Approved — Ready for Phase 2/3 Plan & Tasks)
 
 ## Objective

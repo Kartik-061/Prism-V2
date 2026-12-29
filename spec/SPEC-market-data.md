@@ -1,6 +1,6 @@
 # Spec: market-data — V1
 
-**Capability Map Ref:** [capability-map.md](file:///e:/Project%20CODEX/Prism-V2/spec/capability-map.md) (`market-data`)  
+**Capability Map Ref:** [capability-map.md](capability-map.md) (`market-data`)  
 **Status:** Approved (Phase 1 Spec Approved — Ready for Phase 2/3 Plan & Tasks)
 
 ## Objective
@@ -192,7 +192,7 @@ def _parse_positive_float(raw: object, field_name: str) -> float:
 
 - **Always:** Validate all external payloads at the adapter boundary; suppress `logzero`/`SmartApi` before import; enforce `0.35s` request pacing; isolate all cache/file tests with `tmp_path`; verify per-symbol `source == ANGEL_ONE_LIVE`.
 - **Ask first:** Adding any new broker provider (`Fyers`, `Kite`) beyond Angel One; altering default strategic asset weights or adding/removing active sleeves; changing cache formats or external data endpoints.
-- **Never:** Import/call `placeOrder`, `modifyOrder`, `cancelOrder`, or GTT mutation APIs; synthesize `MON100` iNAV; log credentials/headers; commit `.env`, `*broker*.json`, or cache files; write tests that touch real config or `E:\Project CODEX` sibling files during `pytest` runs.
+- **Never:** Import/call `placeOrder`, `modifyOrder`, `cancelOrder`, or GTT mutation APIs; synthesize `MON100` iNAV; log credentials/headers; commit `.env`, `*broker*.json`, or cache files; write tests that touch real config or sibling repository files during `pytest` runs.
 
 ## Success Criteria
 

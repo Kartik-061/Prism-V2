@@ -1,7 +1,7 @@
 # Tasks: Modules 4 & 5 — `handoff-cli` & `backtest-audit`
 
-**Plan Ref:** [tasks/plan.md](file:///e:/Project%20CODEX/Prism-V2/tasks/plan.md)  
-**Spec Refs:** [spec/SPEC-handoff-cli.md](file:///e:/Project%20CODEX/Prism-V2/spec/SPEC-handoff-cli.md), [spec/SPEC-backtest-audit.md](file:///e:/Project%20CODEX/Prism-V2/spec/SPEC-backtest-audit.md)
+**Plan Ref:** [tasks/plan.md](plan.md)  
+**Spec Refs:** [spec/SPEC-handoff-cli.md](../spec/SPEC-handoff-cli.md), [spec/SPEC-backtest-audit.md](../spec/SPEC-backtest-audit.md)
 
 ---
 

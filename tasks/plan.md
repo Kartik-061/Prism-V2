@@ -1,8 +1,8 @@
 # Implementation Plan: Modules 4 & 5 — `handoff-cli` & `backtest-audit`
 
-**Source Specs:** [spec/SPEC-handoff-cli.md](file:///e:/Project%20CODEX/Prism-V2/spec/SPEC-handoff-cli.md), [spec/SPEC-backtest-audit.md](file:///e:/Project%20CODEX/Prism-V2/spec/SPEC-backtest-audit.md)  
-**Quality Contract:** [CONSTRAINTS.md](file:///e:/Project%20CODEX/Prism-V2/CONSTRAINTS.md)  
-**Capability Map:** [spec/capability-map.md](file:///e:/Project%20CODEX/Prism-V2/spec/capability-map.md)  
+**Source Specs:** [spec/SPEC-handoff-cli.md](../spec/SPEC-handoff-cli.md), [spec/SPEC-backtest-audit.md](../spec/SPEC-backtest-audit.md)  
+**Quality Contract:** [CONSTRAINTS.md](../CONSTRAINTS.md)  
+**Capability Map:** [spec/capability-map.md](../spec/capability-map.md)  
 **Prior Modules:** Modules 1–3 (`market-data`, `tax-ledger`, `rebalancer`) signed off (`74 passed in 4.70s`, `87.67%` coverage baseline).
 
 ## Overview
@@ -55,4 +55,4 @@ Build Prism-V2's execution layer (`prism_v2.handoff_cli`) and empirical simulati
 
 ## Open Questions
 
-*(None remaining — all Phase 1 questions resolved in [spec/SPEC-handoff-cli.md](file:///e:/Project%20CODEX/Prism-V2/spec/SPEC-handoff-cli.md) and [spec/SPEC-backtest-audit.md](file:///e:/Project%20CODEX/Prism-V2/spec/SPEC-backtest-audit.md).)*
+*(None remaining — all Phase 1 questions resolved in [spec/SPEC-handoff-cli.md](../spec/SPEC-handoff-cli.md) and [spec/SPEC-backtest-audit.md](../spec/SPEC-backtest-audit.md).)*

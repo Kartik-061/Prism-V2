@@ -1,7 +1,7 @@
 # Capability Map: Prism-V2
 
 **Initiative:** Prism-V2 — Passive Multi-Asset Portfolio Engine, FIFO Tax-Lot Ledger, and Manual CNC Execution Handoff  
-**Parent Ecosystem:** Project CODEX (`E:\Project CODEX`)  
+**Parent Ecosystem:** Project CODEX  
 **Non-Negotiable Architecture:** Strictly passive/structural strategic allocation + threshold cash-flow rebalancing + tax optimization. Zero moving-average switches or momentum timing (`Omni-Terminal` / `Sector-Terminal` negative results). Zero automated broker order dispatch (SEBI April 1, 2026 compliance via manual CNC LIMIT tickets).
 
 ## Module Map

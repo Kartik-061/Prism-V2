@@ -1,7 +1,7 @@
 # Spec: rebalancer — V1
 
-**Capability Map Ref:** [capability-map.md](file:///e:/Project%20CODEX/Prism-V2/spec/capability-map.md) (`rebalancer`)  
-**Depends On:** [SPEC-market-data.md](file:///e:/Project%20CODEX/Prism-V2/spec/SPEC-market-data.md) (`market-data`), [SPEC-tax-ledger.md](file:///e:/Project%20CODEX/Prism-V2/spec/SPEC-tax-ledger.md) (`tax-ledger`)  
+**Capability Map Ref:** [capability-map.md](capability-map.md) (`rebalancer`)  
+**Depends On:** [SPEC-market-data.md](SPEC-market-data.md) (`market-data`), [SPEC-tax-ledger.md](SPEC-tax-ledger.md) (`tax-ledger`)  
 **Status:** Approved (Phase 1 Spec Approved with Refinements & Resolved Open Questions — Ready for Phase 2/3 Plan & Tasks)
 
 ## Objective
