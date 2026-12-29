@@ -285,6 +285,7 @@ def test_historical_series_enforces_naive_index_and_proxy_metadata() -> None:
         proxy_end=date(2024, 1, 2),
         proxy_methodology="Nifty 1D Rate Index less 0.25% TER",
     )
+    assert isinstance(series.bars.index, pd.DatetimeIndex)
     assert series.bars.index.tz is None
 
     aware_idx = pd.to_datetime(["2024-01-01", "2024-01-02"]).tz_localize(ZoneInfo("Asia/Kolkata"))

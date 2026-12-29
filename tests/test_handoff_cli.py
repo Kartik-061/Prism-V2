@@ -12,10 +12,14 @@ from pathlib import Path
 import pytest
 
 from prism_v2.handoff_cli.cli import main
-from prism_v2.handoff_cli.context import CliProviders, format_safe_error, resolve_db_path
+from prism_v2.handoff_cli.context import (
+    CliProviders,
+    HandoffError,
+    format_safe_error,
+    resolve_db_path,
+)
 from prism_v2.handoff_cli.formatter import format_status_report, format_verification_banner
 from prism_v2.handoff_cli.service import (
-    HandoffError,
     run_deposit,
     run_harvest_march,
     run_import_lots,
@@ -899,3 +903,96 @@ def test_handoff_cli_surfaces_redacted_connect_diagnostic_without_secrets(
     )
     fake_host_cfg = extract_config_file_secrets(None, True, project_root=tmp_path)
     assert fake_host_cfg == ()
+
+    # Custom --db propagates into pending SOLD_AWAITING_REBUY reminder command,
+    # --config/--no-sibling-config flags work, and JSON output redacts file secrets
+    from prism_v2.handoff_cli.formatter import format_pending_harvest_reminders
+
+    rem_custom = format_pending_harvest_reminders(
+        [
+            {
+                "id": 7,
+                "symbol": "NIFTYBEES.NS",
+                "shares": 25,
+                "limit_price": 287.0,
+                "rebuy_date": "2027-03-19",
+                "status": "SOLD_AWAITING_REBUY",
+            }
+        ],
+        db_path=db_file,
+    )
+    assert f'--db "{db_file}"' in rem_custom
+
+    cfg_secret_file = tmp_path / "cli_broker.json"
+    cfg_secret_file.write_text(
+        json.dumps(
+            {
+                "API_KEY": "CLI_FILE_SECRET_888",
+                "CLIENT_CODE": "C_FILE_1",
+                "PIN": "0789",
+                "TOTP_KEY": totp_val,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class LeakyInavClient:
+        def fetch_inav(self, manual_override: float | None = None) -> INavSnapshot:
+            return INavSnapshot(
+                symbol="MON100.NS",
+                inav=None,
+                timestamp_ist=None,
+                source=INavSource.UNAVAILABLE,
+                error="iNAV error carrying CLI_FILE_SECRET_888 pin=0789",
+            )
+
+    live_quotes = {
+        sym: _make_quote(sym, 150.0, source=QuoteSource.ANGEL_ONE_LIVE)
+        for sym in (
+            "NIFTYBEES.NS",
+            "JUNIORBEES.NS",
+            "MON100.NS",
+            "GOLDBEES.NS",
+            "SILVERBEES.NS",
+            "LIQUIDCASE.NS",
+        )
+    }
+    seen_cfg: list[tuple[Path | None, bool]] = []
+
+    class CaptureQuoteClient:
+        def get_all_quotes(
+            self,
+            symbols: Sequence[str] | None = None,
+            *,
+            include_depth: bool = True,
+        ) -> dict[str, QuoteSnapshot]:
+            return live_quotes
+
+    def _capture_factory(cfg_p: Path | None, sib: bool) -> CaptureQuoteClient:
+        seen_cfg.append((cfg_p, sib))
+        return CaptureQuoteClient()
+
+    cfg_prov = CliProviders(
+        quote_client_factory=_capture_factory,
+        inav_client_factory=LeakyInavClient,
+        today_fn=lambda: date(2026, 12, 28),
+    )
+    capsys.readouterr()
+    rc_tkt = main(
+        [
+            "ticket",
+            "--db",
+            str(db_file),
+            "--config",
+            str(cfg_secret_file),
+            "--no-sibling-config",
+            "--json",
+        ],
+        providers=cfg_prov,
+    )
+    assert rc_tkt == 0
+    assert seen_cfg[-1] == (cfg_secret_file, False)
+    tkt_json = capsys.readouterr().out
+    assert "CLI_FILE_SECRET_888" not in tkt_json
+    assert "0789" not in tkt_json
+

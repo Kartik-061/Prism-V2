@@ -39,6 +39,7 @@ SPLIT_JUMP_THRESHOLD = 0.80
 LIQUIDCASE_ANNUAL_TER = 0.0025
 GILT5Y_ANNUAL_TER = 0.0010
 MARKET_CLOSE_CACHE_CUTOFF_IST = time(15, 35)
+EOD_PUBLISH_SETTLE_IST = time(19, 30)
 
 _INDEX_NAME_PATTERN = re.compile(r"^[A-Za-z0-9 &._-]+$")
 _DEBT_HIST_INDEX_NAMES = frozenset(
@@ -684,14 +685,17 @@ class HistoricalDataStore:
         self._rbi_rate_csv = rbi_rate_csv
         self._now_fn = now_fn or (lambda: datetime.now(IST))
 
-    def _market_clock_state(self) -> tuple[date, date, bool]:
-        """Return (today_ist, cutoff_closed_date, is_active_intraday_session)."""
+    def _now_ist(self) -> datetime:
         now_raw = self._now_fn()
-        now_ist = (
+        return (
             now_raw.astimezone(IST)
             if now_raw.tzinfo is not None
             else now_raw.replace(tzinfo=IST)
         )
+
+    def _market_clock_state(self) -> tuple[date, date, bool]:
+        """Return (today_ist, cutoff_closed_date, is_active_intraday_session)."""
+        now_ist = self._now_ist()
         today_ist = now_ist.date()
         is_intraday = now_ist.weekday() < 5 and now_ist.time() < MARKET_CLOSE_CACHE_CUTOFF_IST
         cutoff_closed_date = (today_ist - timedelta(days=1)) if is_intraday else today_ist
@@ -704,9 +708,13 @@ class HistoricalDataStore:
         start_date: date,
         end_date: date,
         symbol: str,
+        require_fresh_today: bool = True,
     ) -> tuple[pd.DataFrame, bool]:
-        """Cap bars to completed closes and disallow persisting open/future end_date caches."""
-        _, cutoff_closed_date, _ = self._market_clock_state()
+        """Cap bars to completed closes and disallow persisting open/lagging EOD caches."""
+        now_ist = self._now_ist()
+        today_ist = now_ist.date()
+        is_intraday = now_ist.weekday() < 5 and now_ist.time() < MARKET_CLOSE_CACHE_CUTOFF_IST
+        cutoff_closed_date = (today_ist - timedelta(days=1)) if is_intraday else today_ist
         max_valid_date = min(end_date, cutoff_closed_date)
         sliced = _slice_date_range(bars, start_date, max_valid_date)
         if sliced.empty:
@@ -714,7 +722,15 @@ class HistoricalDataStore:
                 f"No closed observations for {symbol} inside {start_date}..{max_valid_date}",
                 details={"symbol": symbol, "reason": "empty_range"},
             )
-        cacheable = end_date <= cutoff_closed_date
+        latest_bar_date = pd.Timestamp(sliced.index[-1]).date()
+        missing_today_weekday_bar = (
+            require_fresh_today
+            and end_date >= today_ist
+            and now_ist.weekday() < 5
+            and MARKET_CLOSE_CACHE_CUTOFF_IST <= now_ist.time() < EOD_PUBLISH_SETTLE_IST
+            and latest_bar_date < today_ist
+        )
+        cacheable = end_date <= cutoff_closed_date and not missing_today_weekday_bar
         return sliced, cacheable
 
     def _read_cached_bars(self, cache_path: Path) -> pd.DataFrame | None:
@@ -806,7 +822,11 @@ class HistoricalDataStore:
             raw = self._yf_fetcher(symbol, start_date, anchor_end)
             norm = normalize_ohlcv_dataframe(raw)
             sliced, cacheable = self._slice_and_check_cacheable(
-                norm, start_date=start_date, end_date=anchor_end, symbol=symbol
+                norm,
+                start_date=start_date,
+                end_date=anchor_end,
+                symbol=symbol,
+                require_fresh_today=False,
             )
             validate_split_continuity(sliced, symbol)
             if cacheable:

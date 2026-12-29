@@ -1,9 +1,9 @@
 # PRISM-V2: FULL ENGINEERING, TESTING & QUANTITATIVE AUDIT REPORT
 
 **Framework:** Project CODEX Multi-Asset Quantitative House (`E:\Project CODEX`)  
-**Repository:** `E:\Project CODEX\Prism-V2` (Branch `main`, Core `src/`/`tests/`/`scripts/` locked at `ace8b61`)  
+**Repository:** `E:\Project CODEX\Prism-V2` (Branch `main`, synced through `148cfdb` + final live-hardening polish)  
 **Architecture:** Strictly Passive Multi-Asset Portfolio Engine + SQLite FIFO Tax-Lot Ledger + Manual CNC LIMIT Execution Handoff  
-**Date:** December 27, 2026  
+**Date:** December 29, 2026  
 
 ---
 
@@ -38,9 +38,9 @@ All core production code adheres strictly to `spec/` contracts and the shared-lo
 | **`market_data`** | `5` modules | |
 | [universe.py](file:///e:/Project%20CODEX/Prism-V2/src/prism_v2/market_data/universe.py) | `194` lines | Canonical `PRISM_UNIVERSE` (6 default ETFs + `GILT5YBEES.NS` candidate + `NIFTY50_TRI` & `NIFTYNEXT50_TRI`), `SYMBOL_ALIASES`, weight validation (`sum == 1.0`). |
 | [contracts.py](file:///e:/Project%20CODEX/Prism-V2/src/prism_v2/market_data/contracts.py) | `308` lines | Frozen dataclasses (`QuoteSnapshot`, `MarketDepth`, `DepthLevel`, `INavSnapshot`, `HistoricalSeries`), enums (`QuoteSource`, `INavSource`, `HistoryOrigin`, `TaxCategory`), zero `is_mock`/`is_fallback`. |
-| [angel_one.py](file:///e:/Project%20CODEX/Prism-V2/src/prism_v2/market_data/angel_one.py) | `734` lines | Read-only SmartAPI client, lazy import + pre/post `logzero`/`SmartApi` secret suppression, `0.35s` monotonic pacing, `OpenAPIScripMaster.json` (`exch_seg == "NSE"`, `-EQ` filter), `getMarketData("FULL")` depth + per-symbol `ltpData` `alt_tokens` fallback + safe `LOCAL_FALLBACK_STALE`/`UNAVAILABLE`. |
-| [inav.py](file:///e:/Project%20CODEX/Prism-V2/src/prism_v2/market_data/inav.py) | `244` lines | Fail-closed `MON100` live iNAV fetcher (Motilal Oswal / NSE) returning `INavSource.UNAVAILABLE` cleanly on JSON/HTTP failures (no synthetic estimates), plus manual positive `--mon100-inav` override. |
-| [tri_history.py](file:///e:/Project%20CODEX/Prism-V2/src/prism_v2/market_data/tri_history.py) | `976` lines | `niftyindices.com` `/BackPage/...` TRI + debt fetcher, split-adjusted `yfinance` loader + `repair_yfinance_double_divided_splits` + symmetric `-45%/+80%` split-continuity validator, `bridge_index_outage_gaps`, backward return-chained `[PROXY_HISTORY]` builder, local disk cache. |
+| [angel_one.py](file:///e:/Project%20CODEX/Prism-V2/src/prism_v2/market_data/angel_one.py) | `913` lines | Read-only SmartAPI client, lazy import + pre/post `logzero`/`SmartApi` secret suppression, `0.35s` monotonic pacing, `OpenAPIScripMaster.json` (`exch_seg == "NSE"`, `-EQ` filter), `getMarketData("FULL")` depth + per-symbol `ltpData` `alt_tokens` fallback + redacted `last_connect_error`/`last_quote_error` & safe `LOCAL_FALLBACK_STALE`/`UNAVAILABLE`. |
+| [inav.py](file:///e:/Project%20CODEX/Prism-V2/src/prism_v2/market_data/inav.py) | `362` lines | Cookie-warmed NSE `NextApi` (`equityResponse[0]` + `isINav` flag check) primary `MON100` iNAV client with shared monotonic timeout deadline, fail-closed Motilal fallback (`INavSource.UNAVAILABLE`, zero synthetic estimates), and positive `--mon100-inav` override. |
+| [tri_history.py](file:///e:/Project%20CODEX/Prism-V2/src/prism_v2/market_data/tri_history.py) | `1,063` lines | `niftyindices.com` `/BackPage/...` TRI + debt fetcher, split-adjusted `yfinance` loader + `repair_yfinance_double_divided_splits` + symmetric `-45%/+80%` split-continuity validator, `bridge_index_outage_gaps`, `15:35`/`19:30 IST` intraday & publish-lag cache guards, backward return-chained `[PROXY_HISTORY]` builder, local disk cache. |
 | **`tax_ledger`** | `4` modules | |
 | [contracts.py](file:///e:/Project%20CODEX/Prism-V2/src/prism_v2/tax_ledger/contracts.py) | `219` lines | `TaxLot`, `RealizedGainRecord`, `PortfolioState` (`MappingProxyType`), `FillRequest`, `DematLotImport`, `TaxPolicy`, `FyTaxSummary`, `HarvestPlan`, `HarvestLeg`, typed `TaxLedgerError` hierarchy. |
 | [tax_rules.py](file:///e:/Project%20CODEX/Prism-V2/src/prism_v2/tax_ledger/tax_rules.py) | `205` lines | Exact `relativedelta(years=1)` calendar-anniversary `is_long_term`, Indian FY (`Apr 1..Mar 31`), 4-regime tax matrix (`EQUITY_112A`, `PRECIOUS_METAL`, `OVERSEAS_ETF`, `DEBT_50AA`), deterministic STCL (`30% -> 20% -> 12.5% non-exempt -> 12.5% 112A`) & LTCL (`other_ltcg <-> eq_112a_ltcg`) offsets + 4% cess. |
@@ -51,10 +51,10 @@ All core production code adheres strictly to `spec/` contracts and the shared-lo
 | [guards.py](file:///e:/Project%20CODEX/Prism-V2/src/prism_v2/rebalancer/guards.py) | `354` lines | Per-symbol `QuoteSource.ANGEL_ONE_LIVE` gate, fail-closed `MON100` `+2.5%` iNAV cap, `<= 0.35%` bid-ask spread check, `>= 2.0x` top-5 ask depth cap (`DEPTH_UNAVAILABLE` fail-closed unless unguarded). |
 | [allocator.py](file:///e:/Project%20CODEX/Prism-V2/src/prism_v2/rebalancer/allocator.py) | `677` lines | `±5%` band freeze, post-deposit `+10%` consecutive-LTCG FIFO trim sizing, iterative water-fill allocation across top `1–3` deficit sleeves, integer share rounding matching `SqliteTaxLedger._execute_buy` to 0 ULP cash mismatch. |
 | **`handoff_cli`** | `5` modules | Subcommands (`prism` / `python -m prism_v2.handoff_cli`): `deposit`, `status`, `ticket`, `record-fill`, `import-lots`, `harvest-march`. |
-| [context.py](file:///e:/Project%20CODEX/Prism-V2/src/prism_v2/handoff_cli/context.py) | `332` lines | Injectable `CliProviders`, default gitignored `data/live/prism_ledger.db`, secret discovery & redaction regexes across credentials/tokens/JWTs. |
-| [formatter.py](file:///e:/Project%20CODEX/Prism-V2/src/prism_v2/handoff_cli/formatter.py) | `327` lines | Mandatory per-symbol Verification Banner (`LTP`, `Source`, `IST Timestamp`, `Spread %`, `Top-5 Ask`, `MON100 iNAV`), urgent `SOLD_AWAITING_REBUY` Day `T+1` reminders, CNC LIMIT ticket tables, safe JSON serialization (`allow_nan=False`). |
-| [service.py](file:///e:/Project%20CODEX/Prism-V2/src/prism_v2/handoff_cli/service.py) | `619` lines | Shared CLI orchestration (`run_deposit`, `run_status`, `run_ticket`, `run_record_fill`, `run_import_lots`, `run_harvest_march`) reusing `SqliteTaxLedger.record_fill_atomic`, CSV sanitization (size/symlink/`YYYY-MM-DD`/UTF-8 BOM checks). |
-| [cli.py](file:///e:/Project%20CODEX/Prism-V2/src/prism_v2/handoff_cli/cli.py) / [\_\_main\_\_.py](file:///e:/Project%20CODEX/Prism-V2/src/prism_v2/handoff_cli/__main__.py) | `252` lines | `argparse` entrypoint returning explicit exit codes (`0` OK / `[BLOCKED: MON100]` cash routing, `1` domain/validation/SQLite error, `2` non-live quote / unoverridden `DEPTH_UNAVAILABLE` / `--strict-inav`). |
+| [context.py](file:///e:/Project%20CODEX/Prism-V2/src/prism_v2/handoff_cli/context.py) | `365` lines | Injectable `CliProviders`, default gitignored `data/live/prism_ledger.db`, secret-key allowlisted credential discovery (`Prism`/`Sector`/`Omni` sibling configs) & regex redaction across tokens/JWTs/PINs. |
+| [formatter.py](file:///e:/Project%20CODEX/Prism-V2/src/prism_v2/handoff_cli/formatter.py) | `365` lines | Mandatory per-symbol Verification Banner (`LTP`, `Source`, `IST Timestamp`, `Spread %`, `Top-5 Ask`, `MON100 iNAV`, redacted `[DIAGNOSTIC]`), custom `--db`-aware `SOLD_AWAITING_REBUY` Day `T+1` reminders, CNC LIMIT ticket tables, redacted JSON serialization (`allow_nan=False`). |
+| [service.py](file:///e:/Project%20CODEX/Prism-V2/src/prism_v2/handoff_cli/service.py) | `690` lines | Shared CLI orchestration (`run_deposit`, `run_status`, `run_ticket`, `run_record_fill`, `run_import_lots`, `run_harvest_march`) reusing `SqliteTaxLedger.record_fill_atomic`, CSV sanitization, offline test isolation, and warning/error redaction. |
+| [cli.py](file:///e:/Project%20CODEX/Prism-V2/src/prism_v2/handoff_cli/cli.py) / [\_\_main\_\_.py](file:///e:/Project%20CODEX/Prism-V2/src/prism_v2/handoff_cli/__main__.py) | `302` lines | `argparse` entrypoint (`--config`, `--no-sibling-config`, `--json` redaction) returning explicit exit codes (`0` OK / `[BLOCKED: MON100]` cash routing, `1` domain/validation/SQLite error, `2` non-live quote / unoverridden `DEPTH_UNAVAILABLE` / `--strict-inav`). |
 | **`backtest_audit`** | `6` modules | Zero shadow loops — executes `SqliteTaxLedger(":memory:")`, `plan_rebalance`, and `plan_march_harvest` directly. |
 | [contracts.py](file:///e:/Project%20CODEX/Prism-V2/src/prism_v2/backtest_audit/contracts.py) | `247` lines | `BacktestScenario`, `LiquidationAudit`, `StrategyMetrics`, `BenchmarkResult`, `BacktestResult`, `HistoryMode` (`live_only` / `proxy_extended_2011`). |
 | [metrics.py](file:///e:/Project%20CODEX/Prism-V2/src/prism_v2/backtest_audit/metrics.py) | `284` lines | Zero-overflow dual-anchor Act/365.25 Rupee XIRR solver (`_XIRR_POS_GRID` / `_XIRR_NEG_GRID`), start-of-day cashflow- and FY-tax-invariant Daily TWR (`(NAV[t] + tax[t]) / (NAV[t-1] + inflow[t]) - 1`), Sharpe/Sortino/Calmar/MaxDD. |
@@ -69,7 +69,7 @@ All core production code adheres strictly to `spec/` contracts and the shared-lo
 
 ## 3. What We Tried, Discovered, & Fixed (Full Engineering Chronology)
 
-Across four clean commits on `main` (`7d81643` -> `d9c55c4` -> `090ddb2` -> `ace8b61`) plus multi-pass adversarial code reviews across Modules 1–5 and live real-data validation, every structural, numeric, and data bug discovered was fixed strictly via RED -> GREEN TDD:
+Across seven development & hardening commits on `main` (`7d81643` -> `d9c55c4` -> `090ddb2` -> `ace8b61` -> `75fb87c` -> `0c55a52` -> `148cfdb`, plus final polish), multi-pass adversarial code reviews, and real-world live broker tests, every structural, numeric, and data bug discovered was fixed strictly via RED -> GREEN TDD:
 
 ### A. Adversarial & Security Reconciliations During Modules 1–5 (`7d81643`)
 1. **Credential Log Hygiene & iNAV Parser (`market-data`):** Hardened `_create_smart_connect` to suppress `logzero`, `SmartApi`, `SmartApi.smartConnect`, `smartConnect`, and `urllib3` handlers both before import and after initialization; fixed JSON-vs-HTML fallthrough in `inav.py` so `{"inav": null}` returns `UNAVAILABLE` immediately; filtered out `quantity <= 0` depth levels and missing-bid books accurately.
@@ -87,27 +87,35 @@ When first connecting `HistoricalDataStore` to live `niftyindices.com` and `yfin
 1. **The Hidden Data Outage:** While inspecting why Test 3B's `2020 COVID-19 Crash` stopped at `2020-01-27` on multi-asset portfolios while `Old V1 (20%×5)` ran to `2020-04-30`, date-gap inspection revealed that **`idx_Nifty_1D_Rate_Index_2011-01-01_2024-01-24.csv` from `niftyindices.com` lacked all 199 calendar days (`135` NSE trading sessions) between `2020-01-27` and `2020-08-13`** (when `NIFTY50_TRI` fell `-37.04%` from `17,010.70` to `10,710.41`!). Because `_align_common_dates` intersects dates across all sleeves, intersecting `LIQUIDCASE.NS` with NSE's incomplete `Nifty 1D Rate Index` erased the entire March 2020 crash from `2011–2026` runs (`Default LIQUIDCASE` showed `-16.76%` fake vs **`-20.19%`** real; `NIFTY50_TRI` showed `-21.64%` fake vs **`-38.28%`** real!).
 2. **Permanent Production Port (`090ddb2`):** Added `bridge_index_outage_gaps(bars, *, reference_index=None, min_gap_days=10)` into [tri_history.py](file:///e:/Project%20CODEX/Prism-V2/src/prism_v2/market_data/tri_history.py) (bridging 135 COVID outage days natively via exact geometric NSE-endpoint compounding without altering `< 20`-row unit fixtures), added `_validate_alignment_coverage` in [engine.py](file:///e:/Project%20CODEX/Prism-V2/src/prism_v2/backtest_audit/engine.py) (`BacktestDataError` on `> 30`-day internal holes or `> 15%` missing `NIFTY50_TRI` sessions), and added strict TDD regression tests (`98 passed`).
 
+### D. Live NSE Smoke Audit, Production Bug Fixes & Minor Polishes (`0c55a52` -> `148cfdb` -> Polish)
+First live NSE broker and `MON100` iNAV runs on `2026-12-28`–`2026-12-29` uncovered four production issues plus three minor polish gaps, all fixed via strict RED -> GREEN TDD:
+1. **Missing `SmartConnect` Websocket Dependency & Connect/Quote Diagnostics (`0c55a52`, `148cfdb`):** Initial live login failed silently on `ModuleNotFoundError: No module named 'websocket'`. Added `websocket-client>=1.9.2` in [pyproject.toml](file:///e:/Project%20CODEX/Prism-V2/pyproject.toml), suppressed `logzero`/`SmartApi` loggers cleanly (`logs/*/app.log` confirmed `0` bytes), populated `last_connect_error` / `last_quote_error` with per-symbol isolation (`_truncate_safe`, `_ERR_KV_QUOTED_RE`), and rendered sanitized `[DIAGNOSTIC]` banner lines without exposing credentials.
+2. **Live `MON100` iNAV Schema & NSE-Primary Deadline Fetch (`0c55a52`, `148cfdb`):** Motilal's AEM shell (`https://www.motilaloswalmf.com/inav`) ceased embedding static JSON, while NSE moved to `NextApi` (`equityResponse[0]` with `metaData`/`priceInfo.isINav`). Updated `Mon100InavClient` to query cookie-warmed NSE `NextApi` primary (sharing a single `timeout_seconds` monotonic deadline across pooled/unpooled transports, tightening Motilal HTML regex fallback, and enforcing `isINav` active flags) — verified live returning **`₹255.84` (`NSE_INAV_LIVE`)**.
+3. **Intraday & Post-Close Publish-Lag Cache Guard (`148cfdb`, Polish):** Guarded `HistoricalDataStore` against saving incomplete intraday bars before `15:35 IST`, future `end_date` CSVs, or delayed-EOD `T-1` bars during the `15:35–19:30 IST` weekday settle window (`require_fresh_today=False` preserved for pre-listing proxy anchors).
+4. **Secret Redaction Scope, CLI Flags & Test Static Typing (Polish):** Restricted `extract_config_file_secrets` to secret keys across `Prism-Terminal`, `Sector-Terminal`, and `Omni-Terminal`, added `--config` / `--no-sibling-config` flags and full `--json` file-secret redaction in `cli.py` + `service.py`, included custom `--db` paths in open `SOLD_AWAITING_REBUY` Day `T+1` rebuy reminders, and cleared all `5` IDE type diagnostics in `test_angel_one_quotes.py` (plus `test_parity.py`, `test_contracts_universe.py`, `test_tri_history.py`, and `test_handoff_cli.py`).
+
 ---
 
 ## 4. Software Testing, Static Gates & Coverage Report
 
-Every automated gate ran clean after final code and research commits:
+Every automated gate ran clean after the final code, test, and report updates:
 
 | Gate / Tool | Command Executed | Result Observed |
 |---|---|---|
 | **Linter (`ruff`)** | `.venv\Scripts\ruff.exe check src tests scripts research` | `All checks passed!` |
 | **Strict Static Types (`mypy`)** | `.venv\Scripts\mypy.exe --strict src scripts research` | `Success: no issues found in 31 source files` |
+| **Cleaned Test Type Check** | `.venv\Scripts\mypy.exe tests/test_angel_one_quotes.py tests/test_contracts_universe.py tests/test_tri_history.py tests/test_parity.py tests/test_handoff_cli.py` | `Success: no issues found in 5 source files` |
 | **Floor & Secret Guard** | `.venv\Scripts\python.exe scripts/floor_guard.py` | `floor-guard: clean` |
-| **Full Offline Test Suite (`pytest`)** | `.venv\Scripts\pytest.exe --cov=src/prism_v2 --cov-branch --cov-report=term-missing` | **`98 passed in 8.95s`**, **`88.13%` total coverage** (`>= 80%` required; `4,316` stmts / `1,532` branches; zero skipped/relaxed assertions) |
+| **Full Offline Test Suite (`pytest`)** | `.venv\Scripts\pytest.exe --cov=src/prism_v2 --cov-branch --cov-report=term-missing` | **`110 passed` (`< 10s`)**, **`88.53%` total coverage** (`>= 80%` required; `4,556` stmts / `1,642` branches; zero skipped/relaxed assertions) |
 
-### Module-Level Statement + Branch Coverage (`pytest --cov`) & Test Inventory (`98` Tests Across `16` Files)
+### Module-Level Statement + Branch Coverage (`pytest --cov`) & Test Inventory (`110` Tests Across `16` Files)
 
 | Module Package | Key Source Coverage (`Stmts` / `Br%` Total Cover) | Test Files Covered (`Count`) |
 |---|---|---|
-| `prism_v2.market_data` | `universe.py` `96%`, `contracts.py` `90%`, `inav.py` `88%`, `angel_one.py` `82%`, `tri_history.py` `82%` | `test_contracts_universe.py` (`9`), `test_angel_one_quotes.py` (`6`), `test_inav.py` (`6`), `test_tri_history.py` (`4`), `test_etf_history_proxy.py` (`9`), `test_security_logging.py` (`11` shared) |
+| `prism_v2.market_data` | `universe.py` `96%`, `inav.py` `91%`, `contracts.py` `90%`, `angel_one.py` `84%`, `tri_history.py` `83%` | `test_contracts_universe.py` (`9`), `test_angel_one_quotes.py` (`9`), `test_inav.py` (`11`), `test_tri_history.py` (`5`), `test_etf_history_proxy.py` (`10`), `test_security_logging.py` (`12` shared) |
 | `prism_v2.tax_ledger` | `contracts.py` `99%`, `tax_rules.py` `96%`, `harvester.py` `94%`, `sqlite_store.py` `87%` | `test_tax_rules.py` (`5`), `test_tax_ledger.py` (`8`), `test_harvester.py` (`5`) |
 | `prism_v2.rebalancer` | `contracts.py` `96%`, `allocator.py` `94%`, `guards.py` `91%` | `test_guards.py` (`6`), `test_rebalancer.py` (`8`) |
-| `prism_v2.handoff_cli` | `cli.py` `94%`, `service.py` `89%`, `formatter.py` `86%`, `context.py` `85%` | `test_handoff_cli.py` (`6`), `test_security_logging.py` (CLI redaction), `test_parity.py` (`3`) |
+| `prism_v2.handoff_cli` | `cli.py` `94%`, `service.py` `91%`, `context.py` `87%`, `formatter.py` `84%` | `test_handoff_cli.py` (`7`), `test_security_logging.py` (CLI redaction), `test_parity.py` (`3`) |
 | `prism_v2.backtest_audit` | `reporting.py` `94%`, `__main__.py` `93%`, `contracts.py` `92%`, `engine.py` `87%`, `benchmarks.py` `85%`, `metrics.py` `85%` | `test_backtest_audit.py` (`6`), `test_parity.py` (`3`) |
 | Infrastructure & Bootstrap | `scripts/floor_guard.py`, project bootstrap | `test_floor_guard.py` (`5`), `test_bootstrap.py` (`1`) |
 
@@ -222,9 +230,13 @@ With zero post-hoc parameter tuning applied, `Prism-V2` **passed 4** pre-registe
   2. **Tail-Risk & Chop Compression (Not CAGR):** Compared with `Blind (₹0, +Harv)`, `Default` lowered `2011–2026` volatility (`10.37% -> 9.54%`), trimmed Max DD (`-22.02% -> -20.19%`), cut `15Y` Monte Carlo `P(DD < -30%)` in half (**`4.08% -> 1.75%`**), and outperformed all three blind controls in the choppy `2024–2026 LIVE_ETF` window (**`8.87%` / `-15.29%` DD** vs **`8.09%–8.68%` / `-16.70%..-17.29%`**), while structurally preventing single-sleeve runaway concentration (`MON100` `39.33%` in V1).
   3. **`>= ₹5,000` Ticket Gate vs `+10%` LTCG Trim:** Enforcing `>= ₹5,000` per bucket (`Variant 3 vs 2`) cost **`-8 bps/yr`** (`-₹84,690`) over 15 years (`-48 bps/yr` over 3 live years via delayed fractional bucket deployment). Adding `+10%` LTCG trims (`Variant 5 vs 4`) added **`+0.10%/yr`** (`+₹94,117`) — **too small to claim as an edge**.
 
-### 3. Variant Choice (`Default 25% LIQUIDCASE` vs `10% GILT5YBEES`) & Operational Pre-Flight
+### 3. Variant Choice (`Default 25% LIQUIDCASE` vs `10% GILT5YBEES`), Live Checks & Pre-Flight
 - **Variant Choice:** `Gilt Split 10%` added **+9 bps/yr** (`12.04%` vs `11.95%` 15Y; `8.93%` vs `8.87%` live) with identical `3x` cost drag (`-0.13%/yr`), slightly higher `2022` rate-hike sensitivity (`+1.66%` vs `+2.08%`), and must pass live `FULL` bid-ask spread (`<= 0.35%`) & top-5 depth (`>= 2x`) verification before replacing `LIQUIDCASE`-only.
-- **Mandatory Live Pre-Flight Protocol (`09:15–15:30 IST` Market Hours):**
-  1. Run read-only market smoke check: `.venv\Scripts\python.exe -m prism_v2.handoff_cli status` and `ticket --deposit 20000` (inspect `Verification Banner`, `ANGEL_ONE_LIVE` per symbol, `LIQUIDCASE` vs `GILT5YBEES` spread/ask depth, live `MON100` iNAV premium %, and verify `logs/` has 0 bytes of secret data).
+- **Verified Live Read-Only Smoke Results (`2026-12-29 19:52–19:55 IST`, Post-Close):**
+  - `status`: Returned `[VERIFIED LIVE: ALL SYMBOLS ANGEL_ONE_LIVE]` across all 6 default sleeves (`GOLDBEES` ₹102.52, `JUNIORBEES` ₹772.31, `LIQUIDCASE` ₹117.69, `MON100` ₹281.84, `NIFTYBEES` ₹287.34, `SILVERBEES` ₹142.01; plus `GILT5YBEES` ₹66.21 under `--variant gilt_split_10`), with `status --json` exiting `0` cleanly.
+  - `MON100` iNAV & Depth Gate: Resolved `₹255.84` (`INavSource.NSE_INAV_LIVE`, `+10.16%` premium vs `+2.50%` cap). Default `ticket --deposit 20000` (after market close when bid book is cleared) failed closed cleanly with exit `2` `[DEPTH_UNAVAILABLE]`; with `--allow-missing-depth` it exited `0`, flagged `[BLOCKED: MON100]`, and routed `₹20,000` into `84 x LIQUIDCASE.NS` + `34 x NIFTYBEES.NS` (`₹321.59` roll-forward cash).
+  - Secret Log Proof: Both `logs/2026-12-28/app.log` and `logs/2026-12-29/app.log` remained `0` bytes.
+- **Final Pre-Order Check (`09:15–15:30 IST` Market Hours):**
+  1. During live NSE market hours, run `.venv\Scripts\python.exe -m prism_v2.handoff_cli status` and `.venv\Scripts\python.exe -m prism_v2.handoff_cli ticket --deposit 20000` (without `--allow-missing-depth`) to confirm live intraday bid-ask spreads (`<= 0.35%`) & top-5 ask depth (`>= 2x`) on `LIQUIDCASE` / `GILT5YBEES` / equities / metals.
   2. If migrating existing Demat holdings, run `import-lots --csv <path> --external-ref initial-demat`.
   3. Place emitted manual CNC **LIMIT** orders with broker, record fills via `record-fill --external-ref ...`, and execute once-yearly mid-March `harvest-march --save` (`Day T` SELL -> `Day T+1` exact-symbol REBUY via `record-fill --harvest-plan-id <id>`).

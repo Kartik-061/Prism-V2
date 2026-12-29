@@ -472,6 +472,10 @@ def run_ticket(
         mon100_inav: INavSnapshot = inav_client.fetch_inav(
             manual_override=mon100_inav_override
         )
+        if mon100_inav.error:
+            mon100_inav = replace(
+                mon100_inav, error=format_safe_error(mon100_inav.error, secrets)
+            )
         banner = format_verification_banner(
             quotes,
             all_symbols,
@@ -509,6 +513,11 @@ def run_ticket(
             mon100_inav=mon100_inav,
             config=cfg,
         )
+        if plan.warnings:
+            plan = replace(
+                plan,
+                warnings=tuple(format_safe_error(w, secrets) for w in plan.warnings),
+            )
 
         if not allow_missing_depth:
             missing_depth = [
@@ -602,7 +611,7 @@ def run_harvest_march(
         with contextlib.closing(deps.ledger_factory(resolved_db)) as ledger:
             state = ledger.get_portfolio_state()
             pending = tuple(ledger.list_harvest_plans(status="SOLD_AWAITING_REBUY"))
-            reminder_banner = format_pending_harvest_reminders(pending)
+            reminder_banner = format_pending_harvest_reminders(pending, db_path=resolved_db)
             held_eq_symbols = sorted(
                 {
                     lot.symbol
@@ -653,6 +662,11 @@ def run_harvest_march(
                 require_live_quotes=True,
                 next_trading_date=next_trading_date,
             )
+            if plan.warnings:
+                plan = replace(
+                    plan,
+                    warnings=tuple(format_safe_error(w, secrets) for w in plan.warnings),
+                )
             saved_ids: tuple[int, ...] = ()
             if save and plan.legs:
                 saved_ids = tuple(ledger.save_harvest_plan(plan))

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
 import pyotp
 import pytest
 
@@ -145,6 +146,7 @@ def test_batched_full_depth_and_partial_alt_token_plus_stale_fallback(tmp_path: 
 
     candles = client.get_historical_candles("NIFTYBEES", days=5)
     assert list(candles.columns) == ["Open", "High", "Low", "Close", "Volume"]
+    assert isinstance(candles.index, pd.DatetimeIndex)
     assert candles.index.tz is None
     assert float(candles["Close"].iloc[-1]) == pytest.approx(275.25)
 
@@ -308,7 +310,7 @@ def test_day1_empty_cache_returns_unavailable_without_filenotfounderror(tmp_path
 
 
 def test_scrip_master_filters_strictly_nse_and_exact_eq_symbols(tmp_path: Path) -> None:
-    raw_master = [
+    raw_master: list[dict[str, object]] = [
         {"exch_seg": "BSE", "symbol": "LIQUIDCASE-EQ", "token": "999999"},
         {"exch_seg": "NSE", "symbol": "LIQUIDCASE-BL", "token": "888888"},
         {"exch_seg": "NSE", "symbol": "LIQUIDCASE-EQ", "token": "22473"},
@@ -392,6 +394,22 @@ def test_connect_records_redacted_last_connect_error_and_clears_on_success(
         def getfeedToken(self) -> str:
             return "FEED_OK"
 
+        def ltpData(
+            self, exchange: str, tradingsymbol: str, symboltoken: str
+        ) -> dict[str, Any]:
+            return {"status": False}
+
+        def getMarketData(
+            self, mode: str, exchangeTokens: dict[str, list[str]]
+        ) -> dict[str, Any]:
+            return {"status": False}
+
+        def getCandleData(self, historicDataParams: dict[str, Any]) -> dict[str, Any]:
+            return {"status": False}
+
+        def searchScrip(self, exchange: str, searchscrip: str) -> dict[str, Any]:
+            return {"status": True, "data": []}
+
     client_flaky = AngelOneQuoteClient(
         project_root=tmp_path,
         allow_sibling_config=False,
@@ -464,6 +482,12 @@ def test_post_connect_quote_errors_record_redacted_last_quote_error_and_reset_wh
                     "message": "Token blocked Bearer JWT_RAW_XYZ",
                 }
             return {"status": False}
+
+        def getCandleData(self, historicDataParams: dict[str, Any]) -> dict[str, Any]:
+            return {"status": False}
+
+        def searchScrip(self, exchange: str, searchscrip: str) -> dict[str, Any]:
+            return {"status": True, "data": []}
 
     client = AngelOneQuoteClient(
         project_root=tmp_path,
@@ -549,6 +573,12 @@ def test_unconfigured_credentials_diagnostic_dict_redaction_and_per_symbol_isola
             if tradingsymbol == "GOLDBEES-EQ":
                 return {"status": False, "errorcode": "AB1018", "message": "Token unavailable"}
             return {"status": True, "data": None}
+
+        def getCandleData(self, historicDataParams: dict[str, Any]) -> dict[str, Any]:
+            return {"status": False}
+
+        def searchScrip(self, exchange: str, searchscrip: str) -> dict[str, Any]:
+            return {"status": True, "data": []}
 
     p_client = AngelOneQuoteClient(
         project_root=tmp_path,

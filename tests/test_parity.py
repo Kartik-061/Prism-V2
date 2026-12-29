@@ -128,7 +128,7 @@ class _SimQuoteClient:
 
 
 class _SimInavClient:
-    def fetch_inav(self, *, manual_override: float | None = None) -> INavSnapshot:
+    def fetch_inav(self, manual_override: float | None = None) -> INavSnapshot:
         assert manual_override is not None
         return INavSnapshot(
             symbol="MON100.NS",

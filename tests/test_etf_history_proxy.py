@@ -76,6 +76,7 @@ def test_backward_chained_proxy_eliminates_seam_jump_and_applies_ter() -> None:
     assert stitched.origin == HistoryOrigin.PROXY_HISTORY
     assert stitched.proxy_start == date(2022, 2, 22)
     assert stitched.proxy_end == date(2022, 2, 23)
+    assert isinstance(stitched.bars.index, pd.DatetimeIndex)
     assert stitched.bars.index.tz is None
     assert len(stitched.bars) == 4
     # Seam return from 2022-02-23 -> 2022-02-24 matches +2.0% exactly (no scaling jump!)
@@ -158,6 +159,7 @@ def test_rbi_rate_csv_secondary_fallback_parser(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     df = import_rbi_rate_csv(rbi_csv)
+    assert isinstance(df.index, pd.DatetimeIndex)
     assert df.index.tz is None
     assert float(df["Close"].iloc[0]) == pytest.approx(100.0)
     assert float(df["Close"].iloc[-1]) > 106.0
@@ -646,4 +648,33 @@ def test_intraday_market_hours_strips_unclosed_bar_and_skips_incomplete_disk_cac
             end_date=date(2024, 1, 5),
         )
     assert split_calls[0] == 1
+
+    # 9. Post-close upstream EOD publish lag (15:45 IST weekday before provider posts bar)
+    #    must NOT lock a T-1 slice into an *_today_ist.csv cache file
+    lag_published = [False]
+
+    def lag_yf(symbol: str, start: date, end: date) -> pd.DataFrame:
+        if not lag_published[0]:
+            return _make_ohlcv(["2026-12-23", "2026-12-24"], [290.38, 288.53])
+        return _make_ohlcv(
+            ["2026-12-23", "2026-12-24", "2026-12-28"],
+            [290.38, 288.53, 289.10],
+        )
+
+    lag_cache = tmp_path / "cache_lag"
+    store_lag = HistoricalDataStore(
+        cache_dir=lag_cache,
+        yf_fetcher=lag_yf,
+        now_fn=lambda: datetime(2026, 12, 28, 15, 45, tzinfo=ist),
+    )
+    lag_first = store_lag.get_series("NIFTYBEES", mode="live_only", start_date=date(2026, 12, 1))
+    assert lag_first.bars.index[-1] == pd.Timestamp("2026-12-24")
+    lag_cache_file = lag_cache / "etf_NIFTYBEES.NS_2026-12-01_2026-12-28.csv"
+    assert not lag_cache_file.exists()
+
+    lag_published[0] = True
+    lag_second = store_lag.get_series("NIFTYBEES", mode="live_only", start_date=date(2026, 12, 1))
+    assert lag_second.bars.index[-1] == pd.Timestamp("2026-12-28")
+    assert lag_cache_file.exists()
+
 

@@ -17,6 +17,7 @@ from prism_v2.handoff_cli.context import (
     StatusResult,
     TicketResult,
     format_safe_error,
+    resolve_db_path,
 )
 from prism_v2.market_data.contracts import INavSnapshot, INavSource, QuoteSnapshot, QuoteSource
 
@@ -96,10 +97,29 @@ def format_verification_banner(
     return "\n".join(lines)
 
 
-def format_pending_harvest_reminders(pending: Sequence[Mapping[str, object]]) -> str:
+def _format_db_cli_flag(db_path: Path | str | None) -> str:
+    if db_path is None:
+        return ""
+    raw = str(db_path).strip()
+    if not raw or raw == ":memory:":
+        return ""
+    try:
+        default_raw = str(resolve_db_path(None))
+        is_default = Path(raw).resolve() == Path(default_raw).resolve()
+    except OSError:
+        return f' --db "{raw}"'
+    return "" if is_default else f' --db "{raw}"'
+
+
+def format_pending_harvest_reminders(
+    pending: Sequence[Mapping[str, object]],
+    *,
+    db_path: Path | str | None = None,
+) -> str:
     """Format prominent reminders for open Day T+1 REBUY harvest legs."""
     if not pending:
         return ""
+    db_flag = _format_db_cli_flag(db_path)
     lines = [
         "!" * 92,
         "  [ACTION REQUIRED: OPEN SOLD_AWAITING_REBUY HARVEST T+1 REBUY LEGS]",
@@ -114,6 +134,7 @@ def format_pending_harvest_reminders(pending: Sequence[Mapping[str, object]]) ->
         lines.append(
             f"    Confirm with: prism record-fill --side BUY --symbol {row['symbol']} "
             f"--shares {row['shares']} --price <FILL_PX> --harvest-plan-id {row['id']}"
+            f"{db_flag}"
         )
     lines.append("!" * 92)
     return "\n".join(lines)
@@ -164,7 +185,11 @@ def format_status_report(result: StatusResult) -> str:
     """Render portfolio holdings, LTCG/STCG split, weight/drift, harvests, and FY tax."""
     lines: list[str] = []
     if result.pending_harvest_rebuys:
-        lines.append(format_pending_harvest_reminders(result.pending_harvest_rebuys))
+        lines.append(
+            format_pending_harvest_reminders(
+                result.pending_harvest_rebuys, db_path=result.db_path
+            )
+        )
     if result.verification_banner:
         lines.append(result.verification_banner)
     lines.extend(
@@ -279,7 +304,11 @@ def format_harvest_report(result: HarvestResult) -> str:
     """Render pending harvest reminders, verification banner, and T+1 Sec 112A harvest plan."""
     lines: list[str] = []
     if result.pending_harvest_rebuys:
-        lines.append(format_pending_harvest_reminders(result.pending_harvest_rebuys))
+        lines.append(
+            format_pending_harvest_reminders(
+                result.pending_harvest_rebuys, db_path=result.db_path
+            )
+        )
     lines.append(result.verification_banner)
     lines.extend(
         [

@@ -7,6 +7,7 @@ from datetime import date
 from pathlib import Path
 
 import httpx
+import pandas as pd
 import pytest
 
 from prism_v2.market_data.contracts import HistoricalFetchError, HistoryOrigin
@@ -52,6 +53,7 @@ def test_fetch_nifty_tri_chunks_multi_year_range_and_normalizes_dates() -> None:
     assert len(seen_payloads) == 2
     assert series.symbol == "NIFTY50_TRI"
     assert series.origin == HistoryOrigin.EXCHANGE_OFFICIAL_TRI
+    assert isinstance(series.bars.index, pd.DatetimeIndex)
     assert series.bars.index.tz is None
     assert series.bars.index.is_monotonic_increasing
     assert len(series.bars) == 4

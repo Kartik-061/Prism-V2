@@ -15,9 +15,9 @@ import pytest
 from prism_v2.market_data.angel_one import (
     AngelOneQuoteClient,
     BrokerCredentials,
-    CredentialConfigError,
     suppress_broker_loggers,
 )
+from prism_v2.market_data.contracts import CredentialConfigError
 
 
 def test_importing_market_data_does_not_eagerly_import_smartconnect() -> None:
@@ -154,6 +154,22 @@ def test_smartconnect_init_rearming_logzero_logfile_is_neutralized(
         def getfeedToken(self) -> str:
             return ""
 
+        def ltpData(
+            self, exchange: str, tradingsymbol: str, symboltoken: str
+        ) -> dict[str, Any]:
+            return {"status": False}
+
+        def getMarketData(
+            self, mode: str, exchangeTokens: dict[str, list[str]]
+        ) -> dict[str, Any]:
+            return {"status": False}
+
+        def getCandleData(self, historicDataParams: dict[str, Any]) -> dict[str, Any]:
+            return {"status": False}
+
+        def searchScrip(self, exchange: str, searchscrip: str) -> dict[str, Any]:
+            return {"status": True, "data": []}
+
     cfg = tmp_path / "config" / "broker_angel_one.json"
     cfg.parent.mkdir(parents=True, exist_ok=True)
     cfg.write_text(
@@ -206,6 +222,22 @@ def test_failed_reconnect_clears_stale_tokens(tmp_path: Path) -> None:
 
         def getfeedToken(self) -> str:
             return "SECRET_OLD_FEED"
+
+        def ltpData(
+            self, exchange: str, tradingsymbol: str, symboltoken: str
+        ) -> dict[str, Any]:
+            return {"status": False}
+
+        def getMarketData(
+            self, mode: str, exchangeTokens: dict[str, list[str]]
+        ) -> dict[str, Any]:
+            return {"status": False}
+
+        def getCandleData(self, historicDataParams: dict[str, Any]) -> dict[str, Any]:
+            return {"status": False}
+
+        def searchScrip(self, exchange: str, searchscrip: str) -> dict[str, Any]:
+            return {"status": True, "data": []}
 
     cfg = tmp_path / "config" / "broker_angel_one.json"
     cfg.parent.mkdir(parents=True, exist_ok=True)
@@ -274,6 +306,22 @@ def test_failed_smartapi_session_and_request_leak_zero_credentials(
 
         def getfeedToken(self) -> str:
             return ""
+
+        def ltpData(
+            self, exchange: str, tradingsymbol: str, symboltoken: str
+        ) -> dict[str, Any]:
+            return {"status": False}
+
+        def getMarketData(
+            self, mode: str, exchangeTokens: dict[str, list[str]]
+        ) -> dict[str, Any]:
+            return {"status": False}
+
+        def getCandleData(self, historicDataParams: dict[str, Any]) -> dict[str, Any]:
+            return {"status": False}
+
+        def searchScrip(self, exchange: str, searchscrip: str) -> dict[str, Any]:
+            return {"status": True, "data": []}
 
     cfg = tmp_path / "config" / "broker_angel_one.json"
     cfg.parent.mkdir(parents=True)
@@ -357,6 +405,22 @@ def test_connect_resuppresses_loggers_after_factory_rearm(
         def getfeedToken(self) -> str:
             return "FEED_TOK_999"
 
+        def ltpData(
+            self, exchange: str, tradingsymbol: str, symboltoken: str
+        ) -> dict[str, Any]:
+            return {"status": False}
+
+        def getMarketData(
+            self, mode: str, exchangeTokens: dict[str, list[str]]
+        ) -> dict[str, Any]:
+            return {"status": False}
+
+        def getCandleData(self, historicDataParams: dict[str, Any]) -> dict[str, Any]:
+            return {"status": False}
+
+        def searchScrip(self, exchange: str, searchscrip: str) -> dict[str, Any]:
+            return {"status": True, "data": []}
+
     cfg = tmp_path / "config" / "broker_angel_one.json"
     cfg.parent.mkdir(parents=True)
     cfg.write_text(
@@ -392,7 +456,7 @@ def test_floor_guard_json_secrets_prose_softening_and_gitignore() -> None:
     fg_path = Path(__file__).resolve().parents[1] / "scripts" / "floor_guard.py"
     spec = importlib.util.spec_from_file_location("floor_guard_mod", fg_path)
     assert spec is not None and spec.loader is not None
-    fg = importlib.util.module_from_spec(spec)
+    fg: Any = importlib.util.module_from_spec(spec)
     sys.modules["floor_guard_mod"] = fg
     spec.loader.exec_module(fg)
 

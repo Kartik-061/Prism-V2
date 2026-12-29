@@ -12,7 +12,9 @@ from typing import Literal, cast
 from prism_v2.handoff_cli.context import (
     CliProviders,
     HandoffError,
+    _default_quote_factory,
     collect_sensitive_values,
+    extract_config_file_secrets,
     format_safe_error,
 )
 from prism_v2.handoff_cli.formatter import (
@@ -40,6 +42,19 @@ def _parse_date_opt(raw: str | None) -> date | None:
     if raw is None:
         return None
     return date.fromisoformat(raw)
+
+
+def _add_broker_config_flags(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument(
+        "--config",
+        default=None,
+        help="Explicit Angel One JSON config file path",
+    )
+    subparser.add_argument(
+        "--no-sibling-config",
+        action="store_true",
+        help="Disable sibling Project CODEX credential fallback lookup",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -70,6 +85,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_stat.add_argument("--fy", default=None)
     p_stat.add_argument("--ltcg-used", type=float, default=0.0)
     p_stat.add_argument("--offline", action="store_true")
+    _add_broker_config_flags(p_stat)
     p_stat.add_argument("--json", action="store_true")
 
     p_tkt = sub.add_parser("ticket", help="Generate manual CNC LIMIT buy/trim tickets")
@@ -85,6 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tkt.add_argument("--strict-inav", action="store_true")
     p_tkt.add_argument("--allow-missing-depth", action="store_true")
     p_tkt.add_argument("--disable-ltcg-trim", action="store_true")
+    _add_broker_config_flags(p_tkt)
     p_tkt.add_argument("--json", action="store_true")
 
     p_fill = sub.add_parser("record-fill", help="Record confirmed BUY/SELL fill atomically")
@@ -124,6 +141,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_harv.add_argument("--allow-small-harvest", action="store_true")
     p_harv.add_argument("--save", action="store_true")
     p_harv.add_argument("--db", default=None)
+    _add_broker_config_flags(p_harv)
     p_harv.add_argument("--json", action="store_true")
 
     return parser
@@ -134,7 +152,16 @@ def main(argv: Sequence[str] | None = None, *, providers: CliProviders | None = 
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     deps = providers or CliProviders()
-    base_secrets = collect_sensitive_values(deps)
+    base_secrets = list(collect_sensitive_values(deps))
+    raw_cfg = getattr(args, "config", None)
+    cfg_path = Path(raw_cfg) if isinstance(raw_cfg, str) and raw_cfg.strip() else None
+    allow_sibling = not bool(getattr(args, "no_sibling_config", False))
+    if (
+        args.command in {"status", "ticket", "harvest-march"}
+        and not bool(getattr(args, "offline", False))
+        and (cfg_path is not None or deps.quote_client_factory is _default_quote_factory)
+    ):
+        base_secrets.extend(extract_config_file_secrets(cfg_path, allow_sibling))
 
     try:
         if args.command == "deposit":
@@ -160,6 +187,8 @@ def main(argv: Sequence[str] | None = None, *, providers: CliProviders | None = 
                 financial_year=args.fy,
                 external_ltcg_used=args.ltcg_used,
                 offline=args.offline,
+                config_path=cfg_path,
+                allow_sibling_config=allow_sibling,
                 providers=deps,
             )
             print(
@@ -179,6 +208,8 @@ def main(argv: Sequence[str] | None = None, *, providers: CliProviders | None = 
                 strict_inav=args.strict_inav,
                 allow_missing_depth=args.allow_missing_depth,
                 enable_ltcg_trim=not args.disable_ltcg_trim,
+                config_path=cfg_path,
+                allow_sibling_config=allow_sibling,
                 providers=deps,
             )
             print(
@@ -239,6 +270,8 @@ def main(argv: Sequence[str] | None = None, *, providers: CliProviders | None = 
                 min_tax_saved=args.min_tax_saved,
                 allow_small_harvest=args.allow_small_harvest,
                 save=args.save,
+                config_path=cfg_path,
+                allow_sibling_config=allow_sibling,
                 providers=deps,
             )
             print(
@@ -254,7 +287,7 @@ def main(argv: Sequence[str] | None = None, *, providers: CliProviders | None = 
         print(f"ERROR: [{exc.code}] {exc.message}", file=sys.stderr)
         return exc.exit_code
     except ValueError as exc:
-        safe_msg = format_safe_error(exc, collect_sensitive_values(deps))
+        safe_msg = format_safe_error(exc, base_secrets)
         print(f"ERROR: [INVALID_ARGUMENT] {safe_msg}", file=sys.stderr)
         return 1
 
