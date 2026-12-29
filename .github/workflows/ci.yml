@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up uv and Python 3.13
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.13"
+
+      - name: Install locked dependencies
+        run: uv sync --locked --extra dev
+
+      - name: Lint with ruff
+        run: uv run ruff check src tests scripts research
+
+      - name: Strict static type check with mypy
+        run: uv run mypy --strict src scripts research
+
+      - name: Enforce CONSTRAINTS floor guard
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            uv run python scripts/floor_guard.py --base "origin/${{ github.base_ref }}"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            uv run python scripts/floor_guard.py --base HEAD~1
+          else
+            uv run python scripts/floor_guard.py
+          fi
+
+      - name: Run offline tests with branch coverage
+        run: uv run pytest --cov=src/prism_v2 --cov-branch --cov-report=term-missing
