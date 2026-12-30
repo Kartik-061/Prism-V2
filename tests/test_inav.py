@@ -384,3 +384,153 @@ def test_warmup_timeout_aborts_nse_immediately_before_second_wait() -> None:
         "https://www.nseindia.com/get-quotes/equity?symbol=MON100",
         MOTILAL_INAV_URL,
     ]
+
+
+def test_public_nse_helpers_and_exports_in_market_data() -> None:
+    from prism_v2.market_data import (
+        BROWSER_HEADERS,
+        HTML_WARMUP_HEADERS,
+        NSE_ETF_HOME_URL,
+        NSE_ETF_LIST_URL,
+        NseCookieSession,
+        build_nse_quote_url,
+        build_nse_quote_warmup_url,
+        extract_nse_symbol,
+        is_inav_flag_active,
+    )
+
+    assert "Accept-Language" in BROWSER_HEADERS
+    assert "text/html" in HTML_WARMUP_HEADERS["Accept"]
+    assert NSE_ETF_LIST_URL == "https://www.nseindia.com/api/etf"
+    assert NSE_ETF_HOME_URL == "https://www.nseindia.com/market-data/exchange-traded-funds-etf"
+    assert build_nse_quote_url("MON100") == NSE_MON100_URL
+    assert (
+        build_nse_quote_url("M&M")
+        == "https://www.nseindia.com/api/NextApi/apiClient/GetQuoteApi"
+        "?functionName=getSymbolData&marketType=N&series=EQ&symbol=M%26M"
+    )
+    assert (
+        build_nse_quote_warmup_url("MAFANG")
+        == "https://www.nseindia.com/get-quotes/equity?symbol=MAFANG"
+    )
+
+    assert extract_nse_symbol({"metaData": {"symbol": " mafang "}}) == "MAFANG"
+    assert extract_nse_symbol({"metadata": {"symbol": "goldbees-eq"}}) == "GOLDBEES-EQ"
+    assert extract_nse_symbol({"info": {"symbol": "MON100"}}) == "MON100"
+    assert extract_nse_symbol({"symbol": "LIQUIDCASE"}) == "LIQUIDCASE"
+    assert extract_nse_symbol({}) is None
+
+    assert is_inav_flag_active({}) is True
+    assert is_inav_flag_active({"isINav": True}) is True
+    assert is_inav_flag_active({"isINav": "True"}) is True
+    assert is_inav_flag_active({"isInav": "yes"}) is True
+    assert is_inav_flag_active({"isINav": "False"}) is False
+    assert is_inav_flag_active({"isINav": 1}) is False
+
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(200, text="ok")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as pooled:
+        session = NseCookieSession(http_client=pooled, timeout_seconds=5.0)
+        assert (
+            session.get_text(
+                build_nse_quote_url("MAFANG"),
+                referer=build_nse_quote_warmup_url("MAFANG"),
+                warmup_url=build_nse_quote_warmup_url("MAFANG"),
+            )
+            == "ok"
+        )
+        assert (
+            session.get_text(
+                NSE_ETF_LIST_URL,
+                referer=NSE_ETF_HOME_URL,
+                warmup_url=NSE_ETF_HOME_URL,
+            )
+            == "ok"
+        )
+
+    assert seen == [
+        "https://www.nseindia.com/get-quotes/equity?symbol=MAFANG",
+        "https://www.nseindia.com/api/NextApi/apiClient/GetQuoteApi"
+        "?functionName=getSymbolData&marketType=N&series=EQ&symbol=MAFANG",
+        NSE_ETF_LIST_URL,
+    ]
+
+
+def test_nse_cookie_session_validation_warmup_retry_and_per_origin_isolation() -> None:
+    from prism_v2.market_data import (
+        NseCookieSession,
+        build_nse_quote_url,
+        build_nse_quote_warmup_url,
+    )
+
+    for bad_timeout in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ExternalPayloadError):
+            NseCookieSession(timeout_seconds=bad_timeout)
+
+    for bad_sym in ("", "   ", "MON100.NS", "MON100-EQ", "MON100?x=1", "A" * 21):
+        with pytest.raises(ExternalPayloadError):
+            build_nse_quote_url(bad_sym)
+        with pytest.raises(ExternalPayloadError):
+            build_nse_quote_warmup_url(bad_sym)
+
+    warmup_calls: list[str] = []
+    attempt = [0]
+
+    def retry_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "get-quotes" in url:
+            warmup_calls.append(url)
+            attempt[0] += 1
+            if attempt[0] == 1:
+                return httpx.Response(503, text="busy")
+            return httpx.Response(200, text="warm-ok")
+        if url.startswith("https://example.org/warm"):
+            warmup_calls.append(url)
+            return httpx.Response(200, text="other-origin")
+        return httpx.Response(200, text="api-ok")
+
+    with httpx.Client(transport=httpx.MockTransport(retry_handler)) as pooled:
+        sess = NseCookieSession(http_client=pooled, timeout_seconds=5.0)
+        # First call fails warmup (503) -> must NOT mark nseindia.com as warmed
+        assert (
+            sess.get_text(
+                build_nse_quote_url("MON100"),
+                warmup_url=build_nse_quote_warmup_url("MON100"),
+            )
+            == "api-ok"
+        )
+        # Second call to same origin retries warmup and succeeds
+        assert (
+            sess.get_text(
+                build_nse_quote_url("MON100"),
+                warmup_url=build_nse_quote_warmup_url("MON100"),
+            )
+            == "api-ok"
+        )
+        # Third call skips already-warmed nseindia.com, then different origin warms separately
+        assert (
+            sess.get_text(
+                build_nse_quote_url("MAFANG"),
+                warmup_url=build_nse_quote_warmup_url("MAFANG"),
+            )
+            == "api-ok"
+        )
+        assert (
+            sess.get_text(
+                "https://example.org/data",
+                warmup_url="https://example.org/warm",
+            )
+            == "api-ok"
+        )
+
+    assert warmup_calls == [
+        "https://www.nseindia.com/get-quotes/equity?symbol=MON100",
+        "https://www.nseindia.com/get-quotes/equity?symbol=MON100",
+        "https://example.org/warm",
+    ]
+
+

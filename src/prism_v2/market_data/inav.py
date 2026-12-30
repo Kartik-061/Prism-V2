@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import math
 import re
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from urllib.parse import urlparse
+from types import MappingProxyType
+from urllib.parse import quote, urlparse
 
 import httpx
 
@@ -20,24 +22,73 @@ from prism_v2.market_data.contracts import (
 )
 
 MOTILAL_INAV_URL = "https://www.motilaloswalmf.com/inav"
-NSE_MON100_URL = (
-    "https://www.nseindia.com/api/NextApi/apiClient/GetQuoteApi"
-    "?functionName=getSymbolData&marketType=N&series=EQ&symbol=MON100"
-)
-_NSE_HOME_URL = "https://www.nseindia.com/get-quotes/equity?symbol=MON100"
+NSE_ETF_LIST_URL = "https://www.nseindia.com/api/etf"
+NSE_ETF_HOME_URL = "https://www.nseindia.com/market-data/exchange-traded-funds-etf"
+_NSE_URL_SYMBOL_RE = re.compile(r"^[A-Z0-9&-]{1,20}$")
 
-_BROWSER_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    ),
-    "Accept": "application/json, text/plain, */*",
-    "Accept-Language": "en-US,en;q=0.9",
-}
-_HTML_WARMUP_HEADERS = {
-    **_BROWSER_HEADERS,
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-}
+
+def _validate_nse_url_symbol(symbol: str) -> str:
+    if not isinstance(symbol, str):
+        raise ExternalPayloadError(f"Expected string symbol, got {type(symbol).__name__}")
+    cleaned = symbol.strip().upper()
+    if (
+        not cleaned
+        or cleaned.endswith((".NS", "-EQ"))
+        or not _NSE_URL_SYMBOL_RE.fullmatch(cleaned)
+    ):
+        raise ExternalPayloadError(
+            f"Invalid validated NSE symbol for URL construction: {symbol!r}"
+        )
+    return cleaned
+
+
+def _validate_timeout_seconds(timeout_seconds: float) -> float:
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, (int, float))
+        or not math.isfinite(timeout_seconds)
+        or timeout_seconds <= 0.0
+    ):
+        raise ExternalPayloadError(
+            f"timeout_seconds must be positive and finite, got {timeout_seconds!r}"
+        )
+    return float(timeout_seconds)
+
+
+def build_nse_quote_warmup_url(symbol: str) -> str:
+    """Return cookie-warmup page URL for a validated NSE symbol."""
+    encoded = quote(_validate_nse_url_symbol(symbol), safe="")
+    return f"https://www.nseindia.com/get-quotes/equity?symbol={encoded}"
+
+
+def build_nse_quote_url(symbol: str) -> str:
+    """Return NSE NextApi getSymbolData endpoint URL for a validated NSE symbol."""
+    encoded = quote(_validate_nse_url_symbol(symbol), safe="")
+    return (
+        "https://www.nseindia.com/api/NextApi/apiClient/GetQuoteApi"
+        f"?functionName=getSymbolData&marketType=N&series=EQ&symbol={encoded}"
+    )
+
+
+NSE_MON100_URL = build_nse_quote_url("MON100")
+_NSE_HOME_URL = build_nse_quote_warmup_url("MON100")
+
+BROWSER_HEADERS: Mapping[str, str] = MappingProxyType(
+    {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+)
+HTML_WARMUP_HEADERS: Mapping[str, str] = MappingProxyType(
+    {
+        **BROWSER_HEADERS,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    }
+)
 _VALID_MON100_SYMBOLS = {"MON100", "MON100-EQ"}
 
 
@@ -113,7 +164,8 @@ def parse_motilal_inav_payload(raw_text: str) -> float | None:
     return None
 
 
-def _extract_nse_symbol(payload: Mapping[str, object]) -> str | None:
+def extract_nse_symbol(payload: Mapping[str, object]) -> str | None:
+    """Extract normalized uppercase NSE ticker from NextApi or legacy payloads."""
     for section_key in ("info", "metaData", "metadata"):
         section = payload.get(section_key)
         if isinstance(section, Mapping):
@@ -126,7 +178,8 @@ def _extract_nse_symbol(payload: Mapping[str, object]) -> str | None:
     return None
 
 
-def _is_inav_flag_active(section: Mapping[str, object]) -> bool:
+def is_inav_flag_active(section: Mapping[str, object]) -> bool:
+    """Return True unless an explicit isINav/isInav flag indicates inactive iNAV."""
     for flag_key in ("isINav", "isInav"):
         if flag_key in section:
             raw_flag = section[flag_key]
@@ -156,20 +209,20 @@ def parse_nse_inav_payload(raw_text: str) -> float | None:
     else:
         target = payload
 
-    sym = _extract_nse_symbol(target)
+    sym = extract_nse_symbol(target)
     if sym not in _VALID_MON100_SYMBOLS:
         return None
-    if not _is_inav_flag_active(target):
+    if not is_inav_flag_active(target):
         return None
 
     for sec_key in ("metaData", "metadata", "info"):
         sec = target.get(sec_key)
-        if isinstance(sec, Mapping) and not _is_inav_flag_active(sec):
+        if isinstance(sec, Mapping) and not is_inav_flag_active(sec):
             return None
 
     price_info = target.get("priceInfo")
     if isinstance(price_info, Mapping):
-        if not _is_inav_flag_active(price_info):
+        if not is_inav_flag_active(price_info):
             return None
         val = _extract_from_mapping(price_info)
         if val is not None:
@@ -184,24 +237,23 @@ def parse_nse_inav_payload(raw_text: str) -> float | None:
     return _extract_from_mapping(target)
 
 
-class Mon100InavClient:
-    """Live MON100 iNAV validator failing closed to UNAVAILABLE on fetch errors."""
+class NseCookieSession:
+    """Cookie-warmed synchronous HTTP text client shared across NSE endpoints."""
 
     def __init__(
         self,
         *,
-        motilal_url: str = MOTILAL_INAV_URL,
-        nse_url: str = NSE_MON100_URL,
         timeout_seconds: float = 5.0,
         http_client: httpx.Client | None = None,
     ) -> None:
-        self.motilal_url = motilal_url
-        self.nse_url = nse_url
-        self.timeout_seconds = timeout_seconds
+        self.timeout_seconds = _validate_timeout_seconds(timeout_seconds)
         self._http_client = http_client
-        self._nse_cookies_warmed = False
+        self._warmed_origins: set[str] = set()
+        self._lock = threading.Lock()
 
-    def _warmup_url_for(self, target_url: str) -> str:
+    def _warmup_url_for(self, target_url: str, fallback_warmup: str | None) -> str:
+        if fallback_warmup is not None:
+            return fallback_warmup
         if target_url == NSE_MON100_URL:
             return _NSE_HOME_URL
         parsed = urlparse(target_url)
@@ -218,18 +270,17 @@ class Mon100InavClient:
         pass_timeout_kwarg: bool,
     ) -> bool:
         remaining = max(0.1, deadline - time.monotonic())
+        warmup_headers = dict(HTML_WARMUP_HEADERS)
         try:
             if pass_timeout_kwarg:
                 resp = client.get(
                     warmup_url,
-                    headers=_HTML_WARMUP_HEADERS,
+                    headers=warmup_headers,
                     timeout=remaining,
                     follow_redirects=True,
                 )
             else:
-                resp = client.get(
-                    warmup_url, headers=_HTML_WARMUP_HEADERS, timeout=remaining
-                )
+                resp = client.get(warmup_url, headers=warmup_headers, timeout=remaining)
         except httpx.TimeoutException:
             raise
         except httpx.HTTPError:
@@ -244,18 +295,22 @@ class Mon100InavClient:
         deadline: float,
         warmup_url: str,
         *,
-        warm_nse_cookies: bool,
+        warm_cookies: bool,
         is_pooled: bool,
     ) -> str:
-        if warm_nse_cookies and not (is_pooled and self._nse_cookies_warmed):
-            _ = self._warm_cookies(
+        origin = urlparse(warmup_url).netloc.lower() or "default"
+        with self._lock:
+            needs_warmup = warm_cookies and not (is_pooled and origin in self._warmed_origins)
+        if needs_warmup:
+            warmed_ok = self._warm_cookies(
                 client, warmup_url, deadline, pass_timeout_kwarg=is_pooled
             )
-            if is_pooled:
-                self._nse_cookies_warmed = True
+            if is_pooled and warmed_ok:
+                with self._lock:
+                    self._warmed_origins.add(origin)
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
-            raise httpx.ReadTimeout("NSE iNAV total timeout budget exhausted")
+            raise httpx.ReadTimeout("NSE HTTP total timeout budget exhausted")
         if is_pooled:
             resp = client.get(url, headers=headers, timeout=remaining, follow_redirects=True)
         else:
@@ -263,19 +318,21 @@ class Mon100InavClient:
         resp.raise_for_status()
         return resp.text
 
-    def _get_text(
+    def get_text(
         self,
         url: str,
         *,
         referer: str | None = None,
-        warm_nse_cookies: bool = False,
+        warmup_url: str | None = None,
+        warm_cookies: bool = True,
     ) -> str:
-        headers = dict(_BROWSER_HEADERS)
+        """Fetch response text cleanly with optional cookie warmup and shared deadline."""
+        headers = dict(BROWSER_HEADERS)
         if referer is not None:
             headers["Referer"] = referer
 
         deadline = time.monotonic() + max(0.1, self.timeout_seconds)
-        warmup_url = self._warmup_url_for(url)
+        resolved_warmup = self._warmup_url_for(url, warmup_url)
 
         if self._http_client is not None:
             return self._fetch_with_client(
@@ -283,8 +340,8 @@ class Mon100InavClient:
                 url,
                 headers,
                 deadline,
-                warmup_url,
-                warm_nse_cookies=warm_nse_cookies,
+                resolved_warmup,
+                warm_cookies=warm_cookies,
                 is_pooled=True,
             )
 
@@ -294,10 +351,45 @@ class Mon100InavClient:
                 url,
                 headers,
                 deadline,
-                warmup_url,
-                warm_nse_cookies=warm_nse_cookies,
+                resolved_warmup,
+                warm_cookies=warm_cookies,
                 is_pooled=False,
             )
+
+
+class Mon100InavClient:
+    """Live MON100 iNAV validator failing closed to UNAVAILABLE on fetch errors."""
+
+    def __init__(
+        self,
+        *,
+        motilal_url: str = MOTILAL_INAV_URL,
+        nse_url: str = NSE_MON100_URL,
+        timeout_seconds: float = 5.0,
+        http_client: httpx.Client | None = None,
+    ) -> None:
+        self.motilal_url = motilal_url
+        self.nse_url = nse_url
+        self.timeout_seconds = _validate_timeout_seconds(timeout_seconds)
+        self._http_client = http_client
+        self._session = NseCookieSession(
+            timeout_seconds=self.timeout_seconds,
+            http_client=http_client,
+        )
+
+    def _get_text(
+        self,
+        url: str,
+        *,
+        referer: str | None = None,
+        warm_nse_cookies: bool = False,
+    ) -> str:
+        return self._session.get_text(
+            url,
+            referer=referer,
+            warmup_url=_NSE_HOME_URL if url == NSE_MON100_URL else None,
+            warm_cookies=warm_nse_cookies,
+        )
 
     def fetch_inav(self, manual_override: float | None = None) -> INavSnapshot:
         """Fetch MON100 iNAV from manual override or live Motilal/NSE endpoints."""
