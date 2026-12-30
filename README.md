@@ -1,5 +1,7 @@
 # Prism-V2
 
+[![CI](https://github.com/Kartik-061/Prism-V2/actions/workflows/ci.yml/badge.svg)](https://github.com/Kartik-061/Prism-V2/actions/workflows/ci.yml)
+
 **Passive Multi-Asset ETF Rebalancer, SQLite FIFO Tax-Lot Ledger, and Manual CNC Execution Handoff CLI for Indian Markets**
 
 Prism-V2 replaces discretionary fund picking and brittle moving-average timing rules with a strictly passive, tax-aware capital-allocation engine built for Indian ETF taxation, secondary-market liquidity microstructure, and manual limit-order execution. It reads live market quotes and 5-level order-book depth (without ever placing automated broker orders), checks real-time `MON100` overseas ETF premium against NSE iNAV, emits `>= ₹5,000` manual CNC LIMIT tickets, maintains an atomic SQLite FIFO tax-lot ledger across four Indian tax regimes, and proves 1:1 parity between the live CLI and historical backtester.
