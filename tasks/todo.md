@@ -1,163 +1,117 @@
-# Tasks: Modules 4 & 5 — `handoff-cli` & `backtest-audit`
+# Tasks: Module 6 — `etf-monitor`
 
 **Plan Ref:** [tasks/plan.md](plan.md)  
-**Spec Refs:** [spec/SPEC-handoff-cli.md](../spec/SPEC-handoff-cli.md), [spec/SPEC-backtest-audit.md](../spec/SPEC-backtest-audit.md)
+**Spec Ref:** [spec/SPEC-etf-monitor.md](../spec/SPEC-etf-monitor.md)
+
+*(Completed Modules 4 & 5 plan/todo history is archived cleanly in git history at `fa12e95`.)*
 
 ---
 
-## Task 1: Add `record_fill_atomic` and `record_tax_payment` to `SqliteTaxLedger`
+## Task 1: Promote public NSE helpers in `market_data.inav` & add `etf_monitor/contracts.py`
 
-**Description:** Write TDD-first tests for atomic `--deposit` + `BUY`/`SELL` returning `tx_id` + `--harvest-plan-id` transition (including rollback when harvest transition fails) and `'TAX'` cash outflows (`0 < amount <= cash_balance`), then extend `src/prism_v2/tax_ledger/sqlite_store.py` cleanly.
+**Description:** Write TDD tests first for `normalize_nse_etf_symbol`, `MonitorThresholds` bounds, `DEFAULT_MONITOR_UNIVERSE`, and new public `market_data.inav` helpers, then expose clean public NSE URL/warmup/flag/symbol/session helpers in `market_data.inav` & `__init__.py` (reused by `Mon100InavClient`) and implement `src/prism_v2/etf_monitor/contracts.py`.
 
 **Acceptance criteria:**
-- [x] `record_fill_atomic` executes optional deposit + BUY/SELL fill (returning `(tx_id, gains)`) + optional `harvest_plan_id` transition (`SOLD_AWAITING_REBUY` / `COMPLETED`) inside a single `BEGIN IMMEDIATE` transaction, rolling back ALL changes if harvest transition validation fails.
-- [x] `record_tax_payment` validates exact `date`, positive finite `0 < amount <= cash_balance`, inserts `tx_type='TAX'`, supports SHA-256 `external_ref` idempotency, and decrements `account_state.cash_balance` atomically.
-- [x] Existing `record_fill`, `record_cash_deposit`, `mark_harvest_*`, and all Module 2 tests continue passing 100%.
+- [x] `market_data.inav` & `market_data.__init__` export `BROWSER_HEADERS`, `HTML_WARMUP_HEADERS`, `NSE_ETF_LIST_URL`, `NSE_ETF_HOME_URL`, `build_nse_quote_url`, `build_nse_quote_warmup_url`, `extract_nse_symbol`, `is_inav_flag_active`, and shared cookie-warmed NSE fetch helper without breaking `Mon100InavClient` behavior.
+- [x] `normalize_nse_etf_symbol` strips `.NS`/`-EQ` cleanly and validates strictly against `^[A-Z0-9&-]{1,20}$` (rejecting empty/unsafe inputs with `MonitorValidationError`).
+- [x] `MonitorThresholds` rejects negative/NaN/inf bounds cleanly; `DEFAULT_MONITOR_UNIVERSE` contains all 9 curated ETFs with `EtfCategory`.
 
 **Verification:**
-- [x] Tests pass: `.venv\Scripts\pytest.exe tests/test_tax_ledger.py tests/test_harvester.py`
+- [x] Tests pass: `.venv\Scripts\pytest.exe tests/test_inav.py tests/test_etf_monitor.py -k "contract or normalize or helper"`
 - [x] `.venv\Scripts\ruff.exe check src tests scripts` and `.venv\Scripts\mypy.exe --strict src scripts` pass cleanly
 
-**Dependencies:** Completed Modules 1–3 (`market-data`, `tax-ledger`, `rebalancer`)
+**Dependencies:** Completed `market-data` (`fa12e95`)
 
 **Files likely touched:**
-- `src/prism_v2/tax_ledger/sqlite_store.py`
-- `tests/test_tax_ledger.py`
-- `tests/test_harvester.py`
+- `src/prism_v2/market_data/inav.py`
+- `src/prism_v2/market_data/__init__.py`
+- `src/prism_v2/etf_monitor/contracts.py`
+- `tests/test_inav.py`
+- `tests/test_etf_monitor.py`
 
-**Estimated scope:** Small (3 files)
+**Estimated scope:** Medium (5 files)
 
 ---
 
-## Task 2: Implement `handoff_cli` context, verification formatter & ledger subcommands (`deposit`, `import-lots`, `record-fill`, `status`)
+## Task 2: Implement `etf_monitor` analyzer & NSE NextApi + `/api/etf` client
 
-**Description:** Write TDD-first tests in `tests/test_handoff_cli.py` (using `tmp_path` SQLite DBs + injected mock providers), then implement `src/prism_v2/handoff_cli/context.py` (`CliProviders`, default `<root>/data/live/prism_ledger.db`, secret redaction), `formatter.py` (per-symbol verification banner, ticket tables, open `SOLD_AWAITING_REBUY` banner), and `service.py` (`run_deposit`, `run_import_lots`, `run_record_fill`, `run_status`).
+**Description:** Write TDD-first `MockTransport` tests in `tests/test_etf_monitor.py` covering captured `2026-12-30` payloads (`MON100`, `MAFANG`, `HNGSNGBEES` `inav=0`, `GILT5YBEES` `₹1.46 Cr`, crossed book, two-sided live book, post-close one-sided book, INR & impact-cost unit conversion, verdict precedence, and deterministic `/api/etf` discovery sorting `<= 25`), then implement `analyzer.py` and `client.py`.
 
 **Acceptance criteria:**
-- [x] `run_import_lots` strictly validates CSV header & rows (`symbol,acquired_date,shares,unit_cost[,notes]`), rejects malformed/benchmark/empty CSVs cleanly, and enforces `--external-ref` idempotency.
-- [x] `run_record_fill` delegates to `record_fill_atomic` supporting atomic optional `--deposit` + BUY/SELL + `--harvest-plan-id` transition cleanly.
-- [x] `format_verification_banner` renders per-symbol `ltp`, `QuoteSnapshot.source`, `timestamp_ist`, `spread_pct`, `top5_ask_notional`, and `MON100` `INavSource` + premium %, while `format_safe_error` redacts sensitive secret substrings cleanly.
+- [x] `analyzer.py` collects exhaustive `reasons` and enforces strict verdict precedence `FETCH_FAILED > OVERPRICED_BLOCK > DISCOUNT_ALERT > ILLIQUID_OR_WIDE > UNVERIFIED_INAV > FAIR_LIQUID`.
+- [x] Crossed books (`best_ask < best_bid`) trigger `CROSSED_ORDER_BOOK` (`ILLIQUID_OR_WIDE`); closed/one-sided books apply turnover/impact-cost checks only when two-sided spread is unavailable.
+- [x] `client.py` enforces exact JSON units (`totalTradedValue` INR, `impactCost / 100.0`), isolates single-symbol failures into `FETCH_FAILED`, enforces `<= 25` NextApi discovery cap + polite delay, and never imports private `_` symbols or `angel_one`/`sqlite_store`.
 
 **Verification:**
-- [x] Tests pass: `.venv\Scripts\pytest.exe tests/test_handoff_cli.py -k "deposit or import or record or status or redact"`
+- [x] Tests pass: `.venv\Scripts\pytest.exe tests/test_inav.py tests/test_etf_monitor.py`
 - [x] `.venv\Scripts\ruff.exe check src tests scripts` and `.venv\Scripts\mypy.exe --strict src scripts` pass cleanly
 
 **Dependencies:** Task 1
 
 **Files likely touched:**
-- `src/prism_v2/handoff_cli/context.py`
-- `src/prism_v2/handoff_cli/formatter.py`
-- `src/prism_v2/handoff_cli/service.py`
-- `tests/test_handoff_cli.py`
+- `src/prism_v2/etf_monitor/analyzer.py`
+- `src/prism_v2/etf_monitor/client.py`
+- `tests/test_etf_monitor.py`
 
-**Estimated scope:** Medium (4 files)
+**Estimated scope:** Medium (3 files)
 
 ---
 
-## Task 3: Implement `ticket` & `harvest-march` commands, `cli.py`, `__main__.py` & `prism` entrypoint
+## Checkpoint 1: After Tasks 1–2 (`etf_monitor` Core Complete)
+- [x] `tests/test_inav.py` & `tests/test_etf_monitor.py` pass cleanly (`MockTransport` only)
+- [x] `ruff`, `mypy --strict`, and `scripts/floor_guard.py` pass cleanly
 
-**Description:** Write TDD-first CLI workflow and exit-code tests in `tests/test_handoff_cli.py`, then implement `run_ticket` (`--cash-already-deposited`, `--mon100-inav`, `--strict-inav`, `--allow-missing-depth`, `--disable-ltcg-trim`), `run_harvest_march` (quoting strictly held `EQUITY_112A` symbols + open `SOLD_AWAITING_REBUY` reminders + `--save`), `cli.py` (`argparse`), `__main__.py`, `__init__.py`, and register `prism = "prism_v2.handoff_cli.cli:main"` in `pyproject.toml`.
+---
+
+## Task 3: Implement table, formula-safe CSV, JSON, and single-file HTML renderers
+
+**Description:** Write TDD tests in `tests/test_etf_monitor.py` (`tmp_path` only) covering verdict/premium sorting, explicit `[T-1 NAV]` separation, CSV append + header-once + formula-injection neutralization (`=`, `+`, `-`, `@`, `\t`, `\r`) + symlink safety, strict JSON (`allow_nan=False`), and XSS-escaped offline HTML snapshot output, then implement `src/prism_v2/etf_monitor/renderer.py`.
 
 **Acceptance criteria:**
-- [x] `ticket` exits `2` on any `QuoteSource != ANGEL_ONE_LIVE`, unoverridden `DEPTH_UNAVAILABLE`, or `--strict-inav` block; exits `0` with `[BLOCKED: MON100]` routing inflows to healthy underweight sleeves when `MON100` alone fails iNAV; sets `deposit_amount=0.0` under `--cash-already-deposited`.
-- [x] `harvest-march` fetches live quotes strictly for held `EQUITY_112A` symbols (`include_depth=False`), displays `SOLD_AWAITING_REBUY` Day `T+1` rebuy reminders upfront, and supports `--save` returning persisted `plan_id`s.
-- [x] `python -m prism_v2.handoff_cli --help` runs cleanly and all `tests/test_handoff_cli.py` pass with zero writes outside `tmp_path`.
+- [x] Terminal table never blends `t1_nav` into `live_inav` / `premium_pct`.
+- [x] CSV history logger escapes formula-leading strings cleanly and refuses unsafe symlink targets.
+- [x] Single-file `--html-out` snapshot escapes all untrusted exchange/error strings via `html.escape` and embeds zero external CDN/network URLs.
 
 **Verification:**
-- [x] Tests pass: `.venv\Scripts\pytest.exe tests/test_handoff_cli.py`
+- [x] Tests pass: `.venv\Scripts\pytest.exe tests/test_etf_monitor.py -k "render or csv or html or json"`
 - [x] `.venv\Scripts\ruff.exe check src tests scripts` and `.venv\Scripts\mypy.exe --strict src scripts` pass cleanly
 
 **Dependencies:** Task 2
 
 **Files likely touched:**
-- `src/prism_v2/handoff_cli/service.py`
+- `src/prism_v2/etf_monitor/renderer.py`
+- `tests/test_etf_monitor.py`
+
+**Estimated scope:** Small (2 files)
+
+---
+
+## Task 4: Wire standalone & unified CLI entrypoints and verify end-to-end
+
+**Description:** Write CLI tests in `tests/test_etf_monitor.py` (with injected `httpx.MockTransport` & `tmp_path` only) covering `python -m prism_v2.etf_monitor`, `prism-monitor`, and `prism monitor`, `--symbols`, `--discover-top`, `--category`, `--log-csv`, `--html-out`, `--json`, and exit codes (`0`/`1`/`2`), then implement `etf_monitor/__init__.py`, `etf_monitor/__main__.py`, wire `monitor` forwarding cleanly in `handoff_cli/cli.py`, and register `prism-monitor` in `pyproject.toml`.
+
+**Acceptance criteria:**
+- [x] Both `prism-monitor` (`python -m prism_v2.etf_monitor`) and `prism monitor` run cleanly with zero Angel One config or SQLite DB (`tax_ledger` / `angel_one` / `rebalancer` not imported in `etf_monitor`).
+- [x] CLI rejects invalid arguments/caps cleanly (`exit 1`) and returns `exit 2` if all requested symbols fail (`FETCH_FAILED`) or discovery hits `MonitorFetchError`.
+- [x] Live read-only manual smoke check (`python -m prism_v2.etf_monitor`) succeeds against public NSE without credentials and without `RuntimeWarning`.
+
+**Verification:**
+- [x] Tests pass: `.venv\Scripts\pytest.exe tests/test_etf_monitor.py tests/test_handoff_cli.py`
+- [x] Full suite & gates pass: `.venv\Scripts\ruff.exe check src tests scripts research`, `.venv\Scripts\mypy.exe --strict src scripts research`, `.venv\Scripts\python.exe scripts/floor_guard.py`, `.venv\Scripts\pytest.exe --cov=src/prism_v2 --cov-branch --cov-report=term-missing`
+
+**Dependencies:** Task 3
+
+**Files likely touched:**
+- `src/prism_v2/etf_monitor/__init__.py`
+- `src/prism_v2/etf_monitor/__main__.py`
 - `src/prism_v2/handoff_cli/cli.py`
-- `src/prism_v2/handoff_cli/__main__.py`
-- `src/prism_v2/handoff_cli/__init__.py`
 - `pyproject.toml`
-- `tests/test_handoff_cli.py`
+- `tests/test_etf_monitor.py`
 
-**Estimated scope:** Medium (5 source/config + test update)
-
----
-
-## Checkpoint 1: After Tasks 1–3 (`handoff-cli` Complete)
-- [x] `tests/test_handoff_cli.py`, `tests/test_tax_ledger.py`, `tests/test_harvester.py`, `ruff`, `mypy --strict`, and `scripts/floor_guard.py` pass cleanly
+**Estimated scope:** Medium (5 files)
 
 ---
 
-## Task 4: Implement `backtest_audit` contracts and XIRR / Daily TWR metrics
-
-**Description:** Write TDD-first XIRR analytical, cashflow-invariant Daily TWR, drawdown, Sharpe/Sortino/Calmar, and scenario-validation tests in `tests/test_backtest_audit.py`, then implement `src/prism_v2/backtest_audit/contracts.py` (`BacktestScenario`, `StrategyMetrics`, `LiquidationAudit`, `BacktestResult`, `BacktestError` hierarchy) and `metrics.py`.
-
-**Acceptance criteria:**
-- [x] `compute_xirr` solves Act/365.25 money-weighted returns accurately via bracketed solver (rejecting single-sign/degenerate cashflows cleanly with `BacktestValidationError`).
-- [x] Daily Pre-Tax TWR uses exact formula `r_{t+1} = (NAV[t+1] + tax_outflow[t+1]) / (NAV[t] + inflow[t+1]) - 1.0`, remaining invariant to external SIP deposit timing while accurately measuring market Sharpe/Sortino/Max DD/Calmar.
-
-**Verification:**
-- [x] Tests pass: `.venv\Scripts\pytest.exe tests/test_backtest_audit.py -k "xirr or twr or scenario"`
-- [x] `.venv\Scripts\ruff.exe check src tests scripts` and `.venv\Scripts\mypy.exe --strict src scripts` pass cleanly
-
-**Dependencies:** Completed Modules 1–3
-
-**Files likely touched:**
-- `src/prism_v2/backtest_audit/contracts.py`
-- `src/prism_v2/backtest_audit/metrics.py`
-- `tests/test_backtest_audit.py`
-
-**Estimated scope:** Small (3 files)
-
----
-
-## Task 5: Implement shared backtest engine, TRI benchmarks, reporting & CLI runner
-
-**Description:** Write TDD-first `T` Close -> `T+1` Open simulation, overnight gap-up share clipping (`allow_negative_cash=False`), deterministic `initial_seed`, FY internal tax cash payment (`record_tax_payment`), March harvest `d_{t+1}` SELL -> `d_{t+2}` REBUY, terminal exit liquidation, `[PROXY_HISTORY]` provenance, `default_liquidcase` vs `gilt_split_10`, and continuous-fractional TRI benchmark tests, then implement `engine.py`, `benchmarks.py`, `reporting.py`, `__init__.py`, and `__main__.py`.
-
-**Acceptance criteria:**
-- [x] Zero duplicated FIFO, tax, or rebalancing math in `engine.py` (invokes `SqliteTaxLedger(":memory:")`, `plan_rebalance(...)`, `plan_march_harvest(...)`, and `record_tax_payment(...)` directly).
-- [x] Handles `T` Close -> `T+1` Open execution with gap-up share clipping ensuring `allow_negative_cash=False` holds across all dates, plus `d_0 -> d_1` `initial_seed` schedule cleanly.
-- [x] `benchmarks.py` simulates matched-cashflow continuous fractional `NIFTY50_TRI` & `NIFTYNEXT50_TRI` baselines via `tax_ledger.tax_rules` (`EQUITY_112A`), and `reporting.py` / `__main__.py` prominently label any `[PROXY_HISTORY]` run.
-
-**Verification:**
-- [x] Tests pass: `.venv\Scripts\pytest.exe tests/test_backtest_audit.py`
-- [x] `.venv\Scripts\python.exe -m prism_v2.backtest_audit --help` succeeds and `.venv\Scripts\ruff.exe` / `.venv\Scripts\mypy.exe` pass cleanly
-
-**Dependencies:** Tasks 1, 4
-
-**Files likely touched:**
-- `src/prism_v2/backtest_audit/engine.py`
-- `src/prism_v2/backtest_audit/benchmarks.py`
-- `src/prism_v2/backtest_audit/reporting.py`
-- `src/prism_v2/backtest_audit/__init__.py`
-- `src/prism_v2/backtest_audit/__main__.py`
-- `tests/test_backtest_audit.py`
-
-**Estimated scope:** Medium (6 small files cleanly coherent as Task 5, all internal to `backtest_audit`)
-
----
-
-## Task 6: Implement mandatory 1:1 parity suite (`tests/test_parity.py`)
-
-**Description:** Write end-to-end 1:1 parity tests (`tests/test_parity.py`) executing identical multi-month SIP + LTCG trim + March harvest + terminal exit liquidation scenarios through BOTH `handoff_cli.service` (tmp_path DB) and `backtest_audit.engine` (:memory: DB), asserting zero divergence (`CONSTRAINTS.md` parity gate).
-
-**Acceptance criteria:**
-- [x] Verifies identical `buy_tickets` (`symbol`, `shares`), `trim_tickets`, `HarvestLeg` actions/shares, FIFO realized gains, final share holdings per symbol, FY capital-gains taxes, and final cash balance (`pytest.approx(..., abs=1e-6)`).
-- [x] Tests both `default_liquidcase` and `gilt_split_10` variants across live/parity boundaries.
-
-**Verification:**
-- [x] Parity suite passes: `.venv\Scripts\pytest.exe tests/test_parity.py`
-- [x] Full project suite & quality gates pass: `.venv\Scripts\ruff.exe check src tests scripts`, `.venv\Scripts\mypy.exe --strict src scripts`, `.venv\Scripts\python.exe scripts/floor_guard.py`, `.venv\Scripts\pytest.exe --cov=src/prism_v2 --cov-branch --cov-report=term-missing` (`>= 80%` branch coverage, baseline held `>= 87.67%` within tolerance, `<= 30s` runtime)
-
-**Dependencies:** Tasks 3, 5
-
-**Files likely touched:**
-- `tests/test_parity.py`
-
-**Estimated scope:** Small (1 file)
-
----
-
-## Checkpoint 2: Modules 4–5 Complete (Final Project Gate + Adversarial Review)
-- [x] All Tasks 1–6 checked off and verified after final edit
-- [x] Full `pytest --cov` (`>= 80%` branch coverage, project baseline maintained, `<= 30s` runtime), `ruff`, `mypy --strict`, `floor_guard.py`, `test_parity.py`, and `test_security_logging.py` pass with observed evidence
-- [x] Complete `doubt-driven-development` adversarial review (and offer cross-model review) + `security-and-hardening` audit for final Modules 4–5 sign-off
+## Checkpoint 2: Module 6 Complete (Full Gate + Adversarial & Security Review)
+- [x] Full offline suite (`pytest --cov=src/prism_v2 --cov-branch`, `<= 30s`, `>= 80%` diff coverage, baseline `>= 88.53%` held), `ruff`, `mypy --strict`, and `scripts/floor_guard.py` pass cleanly
+- [x] Complete `doubt-driven-development` adversarial review + `security-and-hardening` audit, plus clean live read-only smoke run before committing on `main`

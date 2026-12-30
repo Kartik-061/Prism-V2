@@ -43,7 +43,14 @@ Prism-V2 separates market boundaries, accounting, allocation logic, execution fo
             |       handoff-cli       | <==== 1:1 ====> |      backtest-audit     |
             | `prism` Manual CNC CLI  |    Parity       | T Close -> T+1 Open Sim |
             | Verification Banner     |    Suite        | Act/365.25 XIRR & TWR   |
-            +-------------------------+                 +-------------------------+
+            +------------+------------+                 +-------------------------+
+                         ^
+                         | (`prism monitor`)
+            +------------+------------+
+            |       etf-monitor       |  Zero Angel One Keys / Zero SQLite DB
+            | NSE Live iNAV & Book,   |  <-- [NSE NextApi + /api/etf]
+            | CSV Log & HTML Snapshot |
+            +-------------------------+
 ```
 
 ### Design Boundaries
@@ -137,9 +144,27 @@ All figures below come directly from [research/robustness_report.md](research/ro
 uv sync --extra dev
 ```
 
-*(Zero broker credentials are required to run the full offline verification suite or `prism status --offline`.)*
+*(Zero broker credentials are required to run the full offline verification suite, `prism-monitor`, or `prism status --offline`.)*
 
-### 2. Optional Live Read-Only Broker Setup
+### 2. Zero-Credential Public NSE ETF Premium & Liquidity Monitor
+
+Inspect real-time NSE `LTP vs iNAV` premiums, bid-ask spreads, NSE impact cost, and daily turnover across overseas, precious-metal, fixed-income, and equity ETFs with **no broker keys or SQLite ledger**:
+
+```bash
+# Default curated 9-ETF watchlist (`prism-monitor`, `python -m prism_v2.etf_monitor`, or `prism monitor`)
+uv run prism-monitor
+uv run prism monitor --category overseas
+
+# Screen NSE's 370+ ETFs and verify top-N live iNAVs (bounded <= 25 NextApi calls)
+uv run prism-monitor --discover-top 12 --category overseas
+
+# Append history log & export single-file offline HTML dashboard snapshot
+uv run prism-monitor --log-csv data/live/etf_history.csv --html-out data/live/etf_monitor.html
+```
+
+Observed live output (`2026-12-30 17:25:07 IST`): `MAFANG` (`+35.90%`, `OVERPRICED_BLOCK`), `MON100` (`+9.50%`, `OVERPRICED_BLOCK`), `GILT5YBEES` (`₹1.46 Cr`, `ILLIQUID_OR_WIDE`), `HNGSNGBEES` (`inav=0` cleanly isolated as `STALE_T1_NAV_ONLY` + `TURNOVER_BELOW_MIN`), `GOLDBEES` (`-0.15%`, `FAIR_LIQUID`), `SILVERBEES` (`+0.64%`, `FAIR_LIQUID`), and `LIQUIDCASE` (`+0.00%`, `FAIR_LIQUID`).
+
+### 3. Optional Live Read-Only Broker Setup & Portfolio CLI
 
 For live NSE quotes and 5-level depth during market hours (`09:15–15:30 IST`), set environment variables (`ANGEL_API_KEY`, `ANGEL_CLIENT_CODE`, `ANGEL_PIN`, `ANGEL_TOTP_KEY`) or place a gitignored `config/broker_angel_one.json` locally and verify offline mode first:
 
@@ -166,7 +191,7 @@ uv run prism harvest-march --date 2027-03-15 --save
 uv run python -m prism_v2.backtest_audit --mode proxy_extended_2011 --deposit 20000
 ```
 
-### 3. Run All Quality, Security & Parity Gates (Offline)
+### 4. Run All Quality, Security & Parity Gates (Offline)
 
 ```bash
 uv run ruff check src tests scripts research
@@ -175,7 +200,7 @@ uv run python scripts/floor_guard.py
 uv run pytest --cov=src/prism_v2 --cov-branch --cov-report=term-missing
 ```
 
-*(Verified offline: `110` tests passing, `88.53%` branch+statement coverage, `mypy --strict` clean across `31` files, `ruff` clean, and zero `floor_guard.py` violations.)*
+*(Verified offline: `121` tests passing, `88.92%` branch+statement coverage, `mypy --strict` clean across `38` files, `ruff` clean, and zero `floor_guard.py` violations.)*
 
 ---
 
@@ -184,4 +209,4 @@ uv run pytest --cov=src/prism_v2 --cov-branch --cov-report=term-missing
 - Full Quantitative & Engineering Report: [PRISM_V2_REPORT.md](PRISM_V2_REPORT.md)
 - Phase 6B Robustness & Stress-Test Tables: [research/robustness_report.md](research/robustness_report.md)
 - Quality Floor & Diff-Guard Rules: [CONSTRAINTS.md](CONSTRAINTS.md)
-- Capability Map & Module Specs: [spec/capability-map.md](spec/capability-map.md), [spec/SPEC-market-data.md](spec/SPEC-market-data.md), [spec/SPEC-tax-ledger.md](spec/SPEC-tax-ledger.md), [spec/SPEC-rebalancer.md](spec/SPEC-rebalancer.md), [spec/SPEC-handoff-cli.md](spec/SPEC-handoff-cli.md), [spec/SPEC-backtest-audit.md](spec/SPEC-backtest-audit.md)
+- Capability Map & Module Specs: [spec/capability-map.md](spec/capability-map.md), [spec/SPEC-market-data.md](spec/SPEC-market-data.md), [spec/SPEC-tax-ledger.md](spec/SPEC-tax-ledger.md), [spec/SPEC-rebalancer.md](spec/SPEC-rebalancer.md), [spec/SPEC-handoff-cli.md](spec/SPEC-handoff-cli.md), [spec/SPEC-backtest-audit.md](spec/SPEC-backtest-audit.md), [spec/SPEC-etf-monitor.md](spec/SPEC-etf-monitor.md)
