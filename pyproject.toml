@@ -34,6 +34,7 @@ dev = [
 
 [project.scripts]
 prism = "prism_v2.handoff_cli.cli:main"
+prism-monitor = "prism_v2.etf_monitor.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -9,6 +9,8 @@ from datetime import date
 from pathlib import Path
 from typing import Literal, cast
 
+from prism_v2.etf_monitor.cli import add_monitor_arguments
+from prism_v2.etf_monitor.cli import main as etf_monitor_main
 from prism_v2.handoff_cli.context import (
     CliProviders,
     HandoffError,
@@ -144,13 +146,23 @@ def build_parser() -> argparse.ArgumentParser:
     _add_broker_config_flags(p_harv)
     p_harv.add_argument("--json", action="store_true")
 
+    p_mon = sub.add_parser(
+        "monitor",
+        help="Run zero-credential public NSE ETF premium & liquidity monitor",
+    )
+    add_monitor_arguments(p_mon)
+
     return parser
 
 
 def main(argv: Sequence[str] | None = None, *, providers: CliProviders | None = None) -> int:
     """Execute CLI command and return POSIX exit status code (0/1/2)."""
+    effective_argv = list(sys.argv[1:] if argv is None else argv)
+    if effective_argv and effective_argv[0] == "monitor":
+        return etf_monitor_main(effective_argv[1:])
+
     parser = build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    args = parser.parse_args(effective_argv)
     deps = providers or CliProviders()
     base_secrets = list(collect_sensitive_values(deps))
     raw_cfg = getattr(args, "config", None)
