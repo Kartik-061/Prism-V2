@@ -14,7 +14,7 @@ Prism-V2 replaces discretionary fund picking and brittle moving-average timing r
 
 ## Architecture
 
-Prism-V2 separates market boundaries, accounting, allocation logic, execution formatting, and simulation into five strictly typed modules (`Python 3.13+`, `mypy --strict`, zero duplicated core logic):
+Prism-V2 separates market boundaries, accounting, allocation logic, execution formatting, simulation, and public ETF monitoring into six strictly typed modules (`Python 3.13+`, `mypy --strict`, zero duplicated core logic):
 
 ```text
   [Angel One SmartAPI (Read-Only)]     [NSE NextApi iNAV]     [niftyindices TRI / yfinance]
