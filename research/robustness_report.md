@@ -2,6 +2,7 @@
 
 - **Generated:** 2026-12-27 14:35:29 IST
 - **Rule Lock:** Production Prism-V2 rules untouched (+/-5% band, +10% LTCG trim, 25/15/15/12.5/7.5/25, >= Rs.5,000 gate).
+- **Methodology Disclosure:** Thresholds and results were committed together, so this is not pre-registered.
 - **Engine Integrity:** Executed directly via `prism_v2.backtest_audit.engine.run_backtest`, `benchmarks.simulate_tri_benchmark`, `tax_ledger.SqliteTaxLedger`, and `rebalancer.plan_rebalance` (zero shadow math).
 - **History Tag Disclosure:** All pre-listing 2011-2024 comparisons contain backward return-chained `[PROXY_HISTORY]` data (`SILVERBEES` pre-2022-02-04, `LIQUIDCASE` pre-2024-01-17, `GILT5YBEES` pre-2021-04-07). In `LIQUIDCASE`, NSE's `Nifty 1D Rate Index` omitted 2020-01-28..2020-08-12 COVID dates: native `HistoricalDataStore` bridges `135` `>10d` outage dates automatically and this research harness additionally bridges minor NSE calendar gaps (`202` dates total) via exact endpoint accrual so all crisis sessions remain aligned.
 
@@ -12,9 +13,11 @@
 | Native HistoricalDataStore Default LIQUIDCASE (135 >10d Gaps Bridged) | 2011-03-29..2026-12-24 | [PROXY_HISTORY] | 12.91% | 11.95% | 11.81% | -20.15% | 9.57% | 0.56 | 0.45 | 0.57 | Rs.968,186 | Rs.10,588,176 |
 | PROXY2011 Default LIQUIDCASE (5% Band + Trim + Harv) | 2011-03-29..2026-12-24 | [PROXY_HISTORY] | 12.91% | 11.95% | 11.90% | -20.19% | 9.54% | 0.57 | 0.47 | 0.57 | Rs.967,685 | Rs.10,591,543 |
 
-## Pre-Registered Pass / Fail Scorecard
+## Six-Part Audit Scorecard
 
-| Check | Pre-Registered Threshold | Observed Result | Verdict |
+Thresholds and results were committed together, so this is not pre-registered.
+
+| Check | Pass Threshold | Observed Result | Verdict |
 |---|---|---|---|
 | **1. Truncation / Zero Lookahead** | 0 mismatches across PIT SIP & March harvest dates | 0 mismatches (25 SIP + 16 Harv) | **PASS** |
 | **2. Calendar Jitter Spread (2011-2026)** | After-Tax XIRR spread <= 0.50% AND Max DD spread <= 1.50% | XIRR 0.12%, DD 0.17% | **PASS** |
@@ -82,7 +85,7 @@
 | Benchmark: NIFTY500_TRI | 2024-01-17..2026-12-24 | EXCHANGE_OFFICIAL_TRI | 4.70% | 4.54% | 8.14% | -18.47% | 14.41% | 0.11 | 0.10 | -0.14 | Rs.1,771 | Rs.770,700 |
 | Benchmark: NIFTYMIDCAP150_TRI | 2024-01-17..2026-12-24 | EXCHANGE_OFFICIAL_TRI | 5.21% | 5.16% | 9.48% | -20.81% | 17.19% | 0.17 | 0.17 | -0.08 | Rs.548 | Rs.777,753 |
 
-*Note: `75% NIFTY50_TRI + 25% LIQUIDCASE` and `55% NIFTY50_TRI + 20% GOLDBEES + 25% LIQUIDCASE` run official `NIFTY50_TRI` scaled to `NIFTYBEES.NS` share-unit granularity inside `run_backtest` so integer lot sizing, Rs.5,000 gating, +/-5% rules, and Sec 112A taxation match 1:1. Actual Yahoo `NIFTYBEES.NS` (`75/25 ETF Diagnostic`) is also reported directly below it.*
+*Note: `75% NIFTY50_TRI + 25% LIQUIDCASE` and `55% NIFTY50_TRI + 20% GOLDBEES + 25% LIQUIDCASE` run official `NIFTY50_TRI` scaled to `NIFTYBEES.NS` share-unit granularity inside `run_backtest` so integer lot sizing, Rs.5,000 gating, +/-5% rules, and Sec 112A taxation match 1:1. Actual Yahoo `NIFTYBEES.NS` (`75/25 ETF Diagnostic`) is also reported directly below it. Note also that the `min=Rs.0` blind fixed-split controls have no Rs 5,000 minimum order, whereas Prism-V2 enforces `>= Rs.5,000` per ticket (`Blind Fixed-Split (min=Rs.5k/bkt, +March Harvest)` is included for a Rs 5,000-bucketed comparison).*
 
 ---
 

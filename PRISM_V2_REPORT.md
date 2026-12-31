@@ -11,8 +11,8 @@
 
 `Prism-V2` was built from scratch to replace the 83-line `Prism-Terminal` V1 prototype with a strictly passive, local SQLite FIFO multi-asset portfolio engine tailored to Indian ETF taxation, secondary-market liquidity checks, and SEBI's April 1, 2026 manual-execution boundary.
 
-> **Phase 6B Quantitative Audit Verdict (`4 / 6 PASS`, `2 / 6 FAIL` — Unedited Pre-Registered Scorecard):**
-> Across `2011–2026 [PROXY_HISTORY]`, `Prism-V2` **passed** zero-lookahead truncation (`0` mismatches), calendar jitter (`0.12%` XIRR / `0.17%` DD spread), `3x` cost resilience (`-0.13%/yr`), and beating `NIFTY50_TRI` & `75/25` on After-Tax Sharpe and Max DD (`0.47 / -20.19%` vs `0.22 / -38.28%` and `0.18 / -27.32%`). It **failed** two pre-registered drawdown thresholds: worst rolling 5-year Max DD hit **`-22.33%`** (threshold `> -22.0%`), and `15Y` block-bootstrap Monte Carlo kept **`90.51%`** of paths shallower than `-25%` with **`1.75%`** breaching `-30%` (targets `>= 95%` and `< 1%`). Moreover, against a true **Blind Fixed-Split** control over `2011–2026`, `±5%` threshold rebalancing **trailed by `-88 bps/yr`** (`11.95%` vs `12.83%` After-Tax XIRR, `-₹8.84L` net wealth) while narrowing Max DD (`-20.19%` vs `-22.02%`), cutting volatility (`9.54%` vs `10.37%`), and reducing `15Y` MC `<-30%` tail risk (`1.75%` vs `4.08%`).
+> **Phase 6B Quantitative Audit Verdict (`4 / 6 PASS`, `2 / 6 FAIL` — thresholds and results were committed together, so this is not pre-registered):**
+> Across `2011–2026 [PROXY_HISTORY]`, `Prism-V2` **passed** zero-lookahead truncation (`0` mismatches), calendar jitter (`0.12%` XIRR / `0.17%` DD spread), `3x` cost resilience (`-0.13%/yr`), and beating `NIFTY50_TRI` & `75/25` on After-Tax Sharpe and Max DD (`0.47 / -20.19%` vs `0.22 / -38.28%` and `0.18 / -27.32%`). It **failed** two drawdown thresholds: worst rolling 5-year Max DD hit **`-22.33%`** (threshold `> -22.0%`), and `15Y` block-bootstrap Monte Carlo kept **`90.51%`** of paths shallower than `-25%` with **`1.75%`** breaching `-30%` (targets `>= 95%` and `< 1%`). Moreover, against a `min=₹0` **Blind Fixed-Split** control over `2011–2026` (which has no Rs 5,000 minimum order), `±5%` threshold rebalancing **trailed on both after-tax return (`11.95%` vs `12.83%`, `-88 bps/yr`) and risk-adjusted return (`0.47` vs `0.52` After-TWR Sharpe)** while narrowing Max DD (`-20.19%` vs `-22.02%`), cutting volatility (`9.54%` vs `10.37%`), and reducing `15Y` MC `<-30%` tail risk (`1.75%` vs `4.08%`).
 
 Drawing directly from negative results audited across sibling Project CODEX repositories:
 - **`Omni-Terminal` (Negative Result):** Active Top-2 Dual Momentum + 200-SMA/50-EMA switching across the 5 macro ETFs trailed a passive Equal-Weight core (**14.51% vs 15.16% CAGR**, **-39.47% vs -24.83% Max DD**, **0.43 vs 0.68 Sharpe**) due to whipsaw and Indian STCG/friction drag.
@@ -156,11 +156,11 @@ All historical datasets reside in gitignored `data/cache/` (`2011-01-01` through
 
 ## 6. Phase 6B Quantitative Robustness & Stress-Test Results
 
-Full unedited empirical tables live in [research/robustness_report.md](research/robustness_report.md). All thresholds below were pre-registered prior to running with **zero tuning or curve-fitting**.
+Full empirical tables live in [research/robustness_report.md](research/robustness_report.md). Thresholds and results were committed together, so this is not pre-registered (no post-hoc weight tuning was applied).
 
-### A. Pre-Registered Pass / Fail Scorecard (`2011–2026 [PROXY_HISTORY]`)
+### A. Six-Part Audit Scorecard (`2011–2026 [PROXY_HISTORY]`)
 
-| Pre-Registered Audit Criterion | Locked Threshold | Observed Result | Verdict |
+| Audit Criterion | Pass Threshold | Observed Result | Verdict |
 |---|---|---|---|
 | **1. Truncation / Zero Lookahead** | `0` ticket/share/cash/tax mismatches under `bars.loc[:d_t]` | `0` mismatches (`25` SIP + `16` Harvest dates); proxy daily return drift `<= 5.052e-16` | **PASS** |
 | **2. Calendar Jitter (`sip_day_bar` 1,5,10,15,20)** | After-Tax XIRR spread `<= 0.50%` AND Max DD spread `<= 1.50%` | After-Tax XIRR spread **`0.12%`**, Max DD spread **`0.17%`** | **PASS** |
@@ -223,11 +223,13 @@ Full unedited empirical tables live in [research/robustness_report.md](research/
 ## 7. Honest Verdict, Full Attribution & Operational Next Steps
 
 ### 1. Final Quantitative Verdict: `4 / 6 PASS`, `2 / 6 FAIL`
-With zero post-hoc parameter tuning applied, `Prism-V2` **passed 4** pre-registered engineering/robustness checks (zero lookahead, calendar jitter, `3x` fee drag, and `2011–2026` After-Tax Sharpe/DD vs `NIFTY50_TRI` and `75/25`) and **failed 2** drawdown-tail checks:
-- **Fail 1 (Rolling 5Y Worst Drawdown):** `Default` recorded **`-22.33%`** worst 5Y rolling Max DD against the **`> -22.0%`** pre-registered ceiling (`Blind Fixed-Split (₹0, No Harv)` worst 5Y Max DD was `-20.66%`).
+Thresholds and results were committed together, so this is not pre-registered; with zero post-hoc parameter tuning applied, `Prism-V2` **passed 4** engineering/robustness checks (zero lookahead, calendar jitter, `3x` fee drag, and `2011–2026` After-Tax Sharpe/DD vs `NIFTY50_TRI` and `75/25`) and **failed 2** drawdown-tail checks:
+- **Fail 1 (Rolling 5Y Worst Drawdown):** `Default` recorded **`-22.33%`** worst 5Y rolling Max DD against the **`> -22.0%`** ceiling (`Blind Fixed-Split (₹0, No Harv)` worst 5Y Max DD was `-20.66%`).
 - **Fail 2 (15Y Bootstrapped Tail Risk):** `Default` kept **`90.51%`** of `10,000` 15-year paths shallower than `-25%` (`< 95%` target) and had **`1.75%`** deeper than `-30%` (`> 1.0%` limit).
 
 ### 2. Clean 5-Way Strategy Attribution (`Blind Fixed-Split` vs `Prism-V2 Threshold`)
+
+*(Note: `min=₹0` blind controls have no Rs 5,000 minimum order, whereas the engine enforces `>= ₹5,000` per ticket; `Variant 3` applies the Rs 5,000 per-bucket gate for a closer comparison.)*
 
 | Variant (`25/15/15/12.5/7.5/25` Strategic Weights) | 2011–2026 Pre / After XIRR | 2011–2026 Max DD | 2011–2026 After-TWR Sharpe | 2011–2026 Total Tax | 2011–2026 Net Wealth | 2024–2026 Live After XIRR | 2024–2026 Live Max DD |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -237,8 +239,8 @@ With zero post-hoc parameter tuning applied, `Prism-V2` **passed 4** pre-registe
 | **`4. Threshold ±5% (No Trim + March Harvest)`** | 12.81% / **11.85%** | **-20.19%** | 0.46 | ₹9,52,280 | ₹1,04,97,426 | — | — |
 | **`5. Default ±5% + +10% Trim + March Harvest`** | 12.91% / **11.95%** | **-20.19%** | 0.47 | ₹9,67,685 | ₹1,05,91,543 | **8.87%** | **-15.29%** |
 
-**What Each Piece Actually Contributes (Zero Hype):**
-- **Threshold Rebalancing (`±5%`) Does Not Add Long-Run Return:** Over `2011–2026 [PROXY_HISTORY]`, greedy deficit-routing (`Variant 4`) trailed `Blind Fixed-Split (₹0, +Harv)` (`Variant 2`) by **`-98 bps/yr`** (`11.85%` vs `12.83%`, `-₹9.78L`), and `Default` (`Variant 5`) trailed by **`-88 bps/yr`** (`-₹8.84L`), because deficit allocation systematically starved outperforming winners (`MON100`, Gold, Silver). Note also that `Band=0.98` vs `Band=0.05` had **`0/190` SIP order differences** (`0/36` live), confirming greedy deficit ranking—not the `+5%` freeze threshold—caused this under-allocation to winners.
+**Observed Contribution of Each Component:**
+- **Threshold Rebalancing (`±5%`) Trails Blind SIP on Return and Sharpe:** Over `2011–2026 [PROXY_HISTORY]`, greedy deficit-routing (`Variant 4`) trailed `Blind Fixed-Split (₹0, +Harv)` (`Variant 2`, no Rs 5,000 minimum order) by **`-98 bps/yr`** (`11.85%` vs `12.83%`, `-₹9.78L`), and `Default` (`Variant 5`) trailed on both after-tax XIRR (**`-88 bps/yr`**, `-₹8.84L`) and after-tax TWR Sharpe (**`0.47` vs `0.52`**), because deficit allocation systematically starved outperforming winners (`MON100`, Gold, Silver). Note also that `Band=0.98` vs `Band=0.05` had **`0/190` SIP order differences** (`0/36` live), confirming greedy deficit ranking—not the `+5%` freeze threshold—caused this under-allocation to winners.
 - **Asset Mix vs Rebalancing Separation (`55/20/25` vs `Old V1` vs `Default`):** Drawdown damping relative to `100% NIFTY50_TRI` (`-38.28%`) comes overwhelmingly from holding **25% Fixed Income + 20% Precious Metals**: even a 3-ETF `55% NIFTY50_TRI + 20% GOLDBEES + 25% LIQUIDCASE` core already hit **`-20.31%` Max DD** and **`9.46%` Vol** without Next50, Nasdaq, or Silver. Higher return vs `55/20/25` (`11.95%` / `12.83%` vs `10.21%`) came from selecting **Nifty Next 50, Nasdaq 100 (`MON100`), and Silver** (`Old V1` 20%×5 with 0% Debt returned `15.09%` Pre / `14.15%` After-Tax XIRR at `-24.63%` Max DD).
 - **What the Engine Mechanics Actually Deliver:**
   1. **March Sec 112A Tax-Gain Harvesting (`+₹82,514` net wealth):** On the clean blind portfolio (`Variant 2 vs 1`), annual `₹1.25L` basis step-ups cut lifetime total taxes by **`₹1,70,072`** (`₹12.27L -> ₹10.57L`) and lifted net wealth by **`+₹82,514`** (`+8 bps/yr`).

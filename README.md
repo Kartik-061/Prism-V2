@@ -4,11 +4,11 @@
 
 **Passive Multi-Asset ETF Rebalancer, SQLite FIFO Tax-Lot Ledger, and Manual CNC Execution Handoff CLI for Indian Markets**
 
-Prism-V2 replaces discretionary fund picking and brittle moving-average timing rules with a strictly passive, tax-aware capital-allocation engine built for Indian ETF taxation, secondary-market liquidity microstructure, and manual limit-order execution. It reads live market quotes and 5-level order-book depth (without ever placing automated broker orders), checks real-time `MON100` overseas ETF premium against NSE iNAV, emits `>= ₹5,000` manual CNC LIMIT tickets, maintains an atomic SQLite FIFO tax-lot ledger across four Indian tax regimes, and proves 1:1 parity between the live CLI and historical backtester.
+Prism-V2 replaces discretionary fund picking and brittle moving-average timing rules with a strictly passive, tax-aware capital-allocation engine built for Indian ETF taxation, secondary-market liquidity microstructure, and manual limit-order execution. It reads live market quotes and 5-level order-book depth (without ever placing automated broker orders), checks real-time `MON100` overseas ETF premium against NSE iNAV, emits `>= ₹5,000` manual CNC LIMIT tickets, maintains an atomic SQLite FIFO tax-lot ledger across four Indian tax regimes, and tests parity between the live CLI and historical backtester.
 
 > **Important Research & Risk Disclosure**
 > - **Fail-Closed By Design:** Live `ticket` generation requires every active/held sleeve to verify `source == ANGEL_ONE_LIVE` and pass spread/depth checks (`<= 0.35%` spread, `>= 2.0x` top-5 ask depth). `MON100.NS` buys are automatically frozen above `+2.50%` over live NSE iNAV (never synthesized).
-> - **Unvarnished Empirical Results:** In pre-registered 6-part adversarial stress testing (`research/robustness_report.md`), Prism-V2 scored **4 / 6 PASS, 2 / 6 FAIL**. Over the `2011–2026` `[PROXY_HISTORY]` window, threshold `±5%` inflow throttling reduced drawdown (`-20.19%` vs `-22.02%`) and 15-year `-25%` drawdown tail probability vs a blind fixed-split SIP, at the cost of `-88 bps/yr` lower after-tax XIRR (`11.95%` vs `12.83%`).
+> - **Observed Empirical Results:** In 6-part stress testing (`research/robustness_report.md` — thresholds and results were committed together, so this is not pre-registered), Prism-V2 scored **4 / 6 PASS, 2 / 6 FAIL**. Over the `2011–2026` `[PROXY_HISTORY]` window, threshold `±5%` inflow throttling reduced drawdown (`-20.19%` vs `-22.02%`) and 15-year `-25%` drawdown tail probability vs a blind fixed-split SIP (`min=₹0`, no Rs 5,000 minimum order), while trailing on after-tax XIRR (`11.95%` vs `12.83%`, `-88 bps/yr`) and after-tax TWR Sharpe (`0.47` vs `0.52`).
 
 ---
 
@@ -100,13 +100,13 @@ Broker log files (`logs/*/app.log`) remained **0 bytes** with zero credentials, 
 
 ---
 
-## Empirical Audit & Pre-Registered Scorecard (`4 / 6 PASS`, `2 / 6 FAIL`)
+## Empirical Audit Scorecard (`4 / 6 PASS`, `2 / 6 FAIL`)
 
-All figures below come directly from [research/robustness_report.md](research/robustness_report.md) using Prism-V2's shared engine and `SqliteTaxLedger` with **zero post-hoc weight tuning**.
+All figures below come directly from [research/robustness_report.md](research/robustness_report.md) using Prism-V2's shared engine and `SqliteTaxLedger` with **zero post-hoc weight tuning** *(note: thresholds and results were committed together, so this is not pre-registered)*.
 
-### 1. Pre-Registered Stress-Test Scorecard
+### 1. Six-Part Stress-Test Scorecard
 
-| Stress Check | Pre-Registered Bar | Observed Result | Verdict |
+| Stress Check | Pass Threshold | Observed Result | Verdict |
 |---|---|---|---|
 | **1. Truncation / Zero Lookahead** | `0` signal/ticket mismatches on `bars.loc[:d_t]` | `0` mismatches (`25` SIP + `16` Harvest bars) | **PASS** |
 | **2. Calendar Jitter (`bar` `1/5/10/15/20`)** | After-Tax XIRR spread `<= 0.50%`, DD spread `<= 1.50%` | XIRR spread `0.12%`, Max DD spread `0.17%` | **PASS** |
@@ -134,7 +134,7 @@ All figures below come directly from [research/robustness_report.md](research/ro
 | **Blind Fixed-Split (`min=₹0`, No Harvest)** | `9.82%` | `8.68%` | `-17.24%` | `0.46` | `818,889` |
 | **Benchmark: `NIFTY50_TRI`** | `4.48%` | `4.28%` | `-15.35%` | `0.03` | `767,721` |
 
-*Key empirical takeaway:* March Sec 112A harvesting reduced cumulative taxes (`₹1,227,471 -> ₹1,057,399` on Blind Fixed-Split) cleanly, and `±5%` rebalancing held drawdowns `-183 bps` shallower on `2011–2026` and `-195 bps` shallower on `2024–2026`, while trailing unthrottled blind SIPs by `-88 bps/yr` when trend winners kept compounding unchecked.
+*Key empirical takeaway:* March Sec 112A harvesting reduced cumulative taxes (`₹1,227,471 -> ₹1,057,399` on Blind Fixed-Split) cleanly, and `±5%` rebalancing held drawdowns `-183 bps` shallower on `2011–2026` and `-195 bps` shallower on `2024–2026`. However, after-tax TWR Sharpe is `0.47` vs `0.52` for the blind fixed split, so the engine trails on both after-tax return (`-88 bps/yr`) and risk-adjusted return over `2011–2026`, winning only on drawdown and volatility. Note also that the `min=₹0` blind fixed-split control above has no Rs 5,000 minimum order (unlike Prism-V2's `>= ₹5,000` ticket gate; a Rs 5,000-bucketed blind control is also reported in [research/robustness_report.md](research/robustness_report.md)).
 
 ---
 
